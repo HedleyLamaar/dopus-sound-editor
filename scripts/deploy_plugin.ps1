@@ -1,25 +1,29 @@
 <#
 .SYNOPSIS
-    Builds and deploys dopus_ableton_viewer.dll into Directory Opus 13's user Viewers directory.
+    Builds and deploys dopus_ableton_viewer.dll into Directory Opus 13's Viewers directory.
 .DESCRIPTION
-    Gracefully closes Directory Opus via dopusrt.exe so dopus.exe releases the loaded DLL lock,
-    copies the freshly built DLL to %AppData%\GPSoftware\Directory Opus\Viewers\, and relaunches Opus.
+    Directory Opus 13 loads native C++ Viewer Plugin DLLs from its installation folder
+    (C:\Program Files\GPSoftware\Directory Opus\Viewers\), which requires Administrator
+    privileges. This script builds the DLL (unless -SkipBuild is passed), closes Directory
+    Opus cleanly via dopusrt.exe, elevates via UAC if needed to copy the DLL, and relaunches
+    Directory Opus non-elevated so drag-and-drop to Ableton Live 12 works normally.
 #>
 [CmdletBinding()]
 param(
     [ValidateSet("x64-release", "x64-debug")]
     [string]$Preset = "x64-release",
     [switch]$SkipBuild,
-    [switch]$NoRelaunch
+    [switch]$NoRelaunch,
+    [string]$DOpusDir = "C:\Program Files\GPSoftware\Directory Opus"
 )
 
 $ErrorActionPreference = "Stop"
 
 $BuildDir = Join-Path $env:LOCALAPPDATA "dopus-ableton-build\$Preset"
 $DllPath  = Join-Path $BuildDir "dopus_ableton_viewer.dll"
-$DestDir  = Join-Path $env:APPDATA "GPSoftware\Directory Opus\Viewers"
-$DOpusExe = "C:\Program Files\GPSoftware\Directory Opus\dopus.exe"
-$DOpusRt  = "C:\Program Files\GPSoftware\Directory Opus\dopusrt.exe"
+$DestDir  = Join-Path $DOpusDir "Viewers"
+$DOpusExe = Join-Path $DOpusDir "dopus.exe"
+$DOpusRt  = Join-Path $DOpusDir "dopusrt.exe"
 
 if (-not $SkipBuild) {
     Write-Host "==> Configuring CMake preset '$Preset'..." -ForegroundColor Cyan
@@ -30,6 +34,33 @@ if (-not $SkipBuild) {
 
 if (-not (Test-Path $DllPath)) {
     throw "Built DLL not found at '$DllPath'. Ensure 'viewer plugins.h' is in third_party\dopus_sdk\ and build succeeded."
+}
+
+# Clean up any stale copy from %AppData%\GPSoftware\Directory Opus\Viewers\
+$OldAppDataDll = Join-Path $env:APPDATA "GPSoftware\Directory Opus\Viewers\dopus_ableton_viewer.dll"
+if (Test-Path $OldAppDataDll) {
+    Remove-Item -Path $OldAppDataDll -Force -ErrorAction SilentlyContinue
+}
+
+# Check for Administrator privileges needed to write into Program Files\GPSoftware\Directory Opus\Viewers
+$principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+$isAdmin = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+
+if (-not $isAdmin) {
+    Write-Host "==> Requesting Administrator privileges (UAC) to copy DLL into '$DestDir'..." -ForegroundColor Yellow
+    $argList = @(
+        "-NoProfile",
+        "-ExecutionPolicy", "Bypass",
+        "-File", "`"$PSCommandPath`"",
+        "-Preset", $Preset,
+        "-SkipBuild",
+        "-DOpusDir", "`"$DOpusDir`""
+    )
+    if ($NoRelaunch) {
+        $argList += "-NoRelaunch"
+    }
+    Start-Process -FilePath "powershell.exe" -ArgumentList $argList -Verb RunAs -Wait
+    exit $LASTEXITCODE
 }
 
 $opusProc = Get-Process -Name "dopus" -ErrorAction SilentlyContinue
@@ -55,7 +86,12 @@ if (-not (Test-Path $DestDir)) {
 Copy-Item -Path $DllPath -Destination (Join-Path $DestDir "dopus_ableton_viewer.dll") -Force
 Write-Host "==> Deployed to '$DestDir\dopus_ableton_viewer.dll'" -ForegroundColor Green
 
-if (-not $NoRelaunch -and (Test-Path $DOpusExe)) {
-    Write-Host "==> Relaunching Directory Opus..." -ForegroundColor Cyan
-    Start-Process -FilePath $DOpusExe
+if (-not $NoRelaunch) {
+    Write-Host "==> Relaunching Directory Opus (non-elevated)..." -ForegroundColor Cyan
+    if (Test-Path $DOpusRt) {
+        # dopusrt.exe starts Directory Opus non-elevated even when invoked from an elevated shell.
+        & $DOpusRt /cmd Go NEW
+    } elseif (Test-Path $DOpusExe) {
+        Start-Process -FilePath "explorer.exe" -ArgumentList "`"$DOpusExe`""
+    }
 }
