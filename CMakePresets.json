@@ -9,7 +9,7 @@
     {
       "name": "windows-x64-base",
       "hidden": true,
-      "generator": "Ninja",
+      "generator": "NMake Makefiles",
       "architecture": {
         "value": "x64",
         "strategy": "external"
@@ -18,8 +18,8 @@
         "value": "host=x64",
         "strategy": "external"
       },
-      "binaryDir": "${sourceDir}/out/build/${presetName}",
-      "installDir": "${sourceDir}/out/install/${presetName}",
+      "binaryDir": "$env{LOCALAPPDATA}/dopus-ableton-build/${presetName}",
+      "installDir": "$env{LOCALAPPDATA}/dopus-ableton-install/${presetName}",
       "cacheVariables": {
         "CMAKE_TOOLCHAIN_FILE": "$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake",
         "VCPKG_TARGET_TRIPLET": "x64-windows-static-md",

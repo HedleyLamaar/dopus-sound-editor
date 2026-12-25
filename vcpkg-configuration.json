@@ -1,0 +1,8 @@
+{
+  "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg-configuration.schema.json",
+  "default-registry": {
+    "kind": "git",
+    "baseline": "84281172fbfc99aa9f24eb48f67009c6a777f228",
+    "repository": "https://github.com/microsoft/vcpkg"
+  }
+}

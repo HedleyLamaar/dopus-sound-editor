@@ -15,8 +15,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-$RepoRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
-$BuildDir = Join-Path $RepoRoot "out\build\$Preset"
+$BuildDir = Join-Path $env:LOCALAPPDATA "dopus-ableton-build\$Preset"
 $DllPath  = Join-Path $BuildDir "dopus_ableton_viewer.dll"
 $DestDir  = Join-Path $env:APPDATA "GPSoftware\Directory Opus\Viewers"
 $DOpusExe = "C:\Program Files\GPSoftware\Directory Opus\dopus.exe"
