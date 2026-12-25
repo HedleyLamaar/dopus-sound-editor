@@ -51,7 +51,9 @@ endif()
 add_library(ableton_core STATIC
     core/include/ableton_core/win32_raii.h
     core/include/ableton_core/audio_buffer.h
+    core/include/ableton_core/audio_dsp.h
     core/src/audio_loader.cpp
+    core/src/audio_dsp.cpp
 )
 target_include_directories(ableton_core
     PUBLIC
@@ -66,14 +68,16 @@ target_link_libraries(ableton_core
 
 # ---------------------------------------------------------------------------
 # Target 2: viewer_ui (STATIC)
-# Shared Direct2D/DirectWrite waveform child HWND + Shared-Mode WASAPI engine.
-# Used by both the DOpus Viewer Plugin DLL and the standalone sandbox host.
+# Shared Direct2D/DirectWrite waveform child HWND + Shared-Mode WASAPI engine
+# + OLE Drag-and-Drop (CF_HDROP) to Ableton Live 12.
 # ---------------------------------------------------------------------------
 add_library(viewer_ui STATIC
     viewer_plugin/include/viewer/theme.h
     viewer_plugin/include/viewer/wasapi_player.h
+    viewer_plugin/include/viewer/ole_drag_drop.h
     viewer_plugin/include/viewer/waveform_window.h
     viewer_plugin/src/wasapi_player.cpp
+    viewer_plugin/src/ole_drag_drop.cpp
     viewer_plugin/src/waveform_window.cpp
 )
 target_include_directories(viewer_ui

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ableton_core/audio_buffer.h"
+#include "ableton_core/audio_dsp.h"
 #include "viewer/theme.h"
 #include "viewer/wasapi_player.h"
 
@@ -17,16 +18,15 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <vector>
 
 namespace viewer {
 
 // Hardware-accelerated Direct2D / DirectWrite child HWND hosting an interactive zoomable
-// waveform display and Shared-Mode WASAPI transport controls.
-// Instantiated per-HWND so multiple DOpus Viewer Panes and Standalone Viewers never collide.
+// waveform display, zero-crossing region selection, OLE drag-and-drop to Ableton Live 12,
+// quick DSP actions, and Shared-Mode WASAPI transport controls.
 class WaveformWindow {
 public:
-    // Optional hook for host-specific messages (e.g., Directory Opus DVPLUGINMSG_*).
-    // Return true if the message was handled and set outResult.
     using CustomMessageHook = std::function<bool(
         WaveformWindow& self,
         UINT msg,
@@ -34,11 +34,9 @@ public:
         LPARAM lParam,
         LRESULT& outResult)>;
 
-    // Registers the Win32 window class (idempotent, safe to call multiple times).
     static bool RegisterWindowClass(HINSTANCE instance) noexcept;
     static void UnregisterWindowClass(HINSTANCE instance) noexcept;
 
-    // Creates a child HWND inside parentWindow and binds a WaveformWindow instance to it.
     static HWND Create(
         HINSTANCE instance,
         HWND parentWindow,
@@ -46,7 +44,6 @@ public:
         bool compactPreviewMode,
         CustomMessageHook customHook = nullptr);
 
-    // Passkey restricting direct construction to WaveformWindow::Create while enabling std::make_unique.
     struct CreateKey {
     private:
         friend class WaveformWindow;
@@ -59,13 +56,8 @@ public:
     WaveformWindow(const WaveformWindow&) = delete;
     WaveformWindow& operator=(const WaveformWindow&) = delete;
 
-    // Begins an asynchronous, non-locking load of an audio file.
     void LoadFileAsync(std::wstring_view filePath);
-
-    // Stops playback and clears the current waveform cleanly (idempotent).
     void Clear();
-
-    // Updates dark/light palette explicitly (also responds automatically to WM_SETTINGCHANGE).
     void SetDarkMode(bool dark);
 
     [[nodiscard]] HWND GetHwnd() const noexcept { return hwnd_; }
@@ -79,11 +71,42 @@ private:
         Error
     };
 
-    enum class HitTarget {
+    enum class ButtonId {
         None,
-        PlayButton,
-        LoopButton,
-        WaveformCanvas
+        Play,
+        Loop,
+        Snap,
+        DragToLive,
+        DspTrim,
+        DspStrip,
+        DspNormalize,
+        DspDcOffset,
+        DspSplitLR,
+        DspMono,
+        DspReverse,
+        DspMicroFade,
+        Undo,
+        Save
+    };
+
+    enum class PointerMode {
+        None,
+        PendingSelectOrSeek,
+        Selecting,
+        DraggingSelStart,
+        DraggingSelEnd,
+        PendingDragToLive,
+        Panning
+    };
+
+    struct ToolbarButton {
+        ButtonId id = ButtonId::None;
+        D2D1_RECT_F rect{};
+        std::wstring label;
+        bool active = false;
+        bool enabled = true;
+        bool isDragPill = false;
+        bool isAccentAction = false;
     };
 
     struct PendingLoadDelivery {
@@ -93,13 +116,14 @@ private:
 
     struct LayoutMetrics {
         D2D1_RECT_F clientRect{};
-        D2D1_RECT_F toolbarRect{};
-        D2D1_RECT_F playBtnRect{};
-        D2D1_RECT_F loopBtnRect{};
+        D2D1_RECT_F transportBarRect{};
+        D2D1_RECT_F dspBarRect{};
         D2D1_RECT_F timeTextRect{};
         D2D1_RECT_F specTextRect{};
+        D2D1_RECT_F toastTextRect{};
         D2D1_RECT_F rulerRect{};
         D2D1_RECT_F canvasRect{};
+        std::vector<ToolbarButton> buttons;
     };
 
     static LRESULT CALLBACK StaticWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -112,20 +136,35 @@ private:
     void UpdateDpi(UINT newDpi) noexcept;
 
     // Layout & hit testing
-    [[nodiscard]] LayoutMetrics ComputeLayout() const noexcept;
-    [[nodiscard]] HitTarget HitTest(float dipX, float dipY, const LayoutMetrics& layout) const noexcept;
+    [[nodiscard]] LayoutMetrics ComputeLayout() const;
+    [[nodiscard]] ButtonId HitTestButton(float dipX, float dipY, const LayoutMetrics& layout) const noexcept;
+    [[nodiscard]] bool IsNearSelectionEdge(float dipX, const D2D1_RECT_F& canvas, bool& outIsStart) const noexcept;
     [[nodiscard]] float PxToDip(int px) const noexcept { return static_cast<float>(px) * 96.0f / dpi_; }
 
-    // View-window math (horizontal zoom & pan in frames)
+    // Selection & viewport math
+    [[nodiscard]] bool HasSelection() const noexcept { return hasSelection_ && selEndFrame_ > selStartFrame_; }
+    void ClearSelection() noexcept;
+    void SetSelectionFrames(uint64_t a, uint64_t b, bool applyZeroCrossingSnap) noexcept;
+    void SyncPlayerRegion() noexcept;
     void ResetViewRange() noexcept;
     void ZoomAroundDipX(float dipX, double zoomFactor) noexcept;
     void PanByDipDelta(float dipDeltaX) noexcept;
     [[nodiscard]] uint64_t DipXToFrame(float dipX, const D2D1_RECT_F& canvas) const noexcept;
     [[nodiscard]] float FrameToDipX(uint64_t frame, const D2D1_RECT_F& canvas) const noexcept;
 
+    // DSP, Undo, Save, and OLE Drag-and-Drop
+    void ExecuteButtonAction(ButtonId id, bool shiftHeld);
+    void ApplyDspResult(ableton_core::DspResult result, bool clearSelectionAfter);
+    void PerformUndo();
+    void PerformSaveAtomic();
+    void PerformSplitStereo();
+    void BeginDragSelectionToAbleton();
+    void ShowToast(std::wstring message, bool isError = false);
+
     // Rendering
     void Render();
-    void DrawToolbar(const LayoutMetrics& layout);
+    void DrawToolbarBars(const LayoutMetrics& layout);
+    void DrawButton(const ToolbarButton& btn);
     void DrawRuler(const LayoutMetrics& layout);
     void DrawWaveform(const LayoutMetrics& layout);
     void DrawCenterMessage(const D2D1_RECT_F& rect, std::wstring_view text, bool isError);
@@ -138,6 +177,7 @@ private:
     static constexpr UINT kMsgLoadComplete = WM_APP + 0x410;
     static constexpr UINT kMsgPlaybackState = WM_APP + 0x411;
     static constexpr UINT_PTR kPlayheadTimerId = 1;
+    static constexpr UINT_PTR kToastTimerId = 2;
 
     HWND hwnd_ = nullptr;
     bool compactPreviewMode_ = true;
@@ -146,10 +186,10 @@ private:
     float dpi_ = 96.0f;
     ViewerTheme theme_{};
 
-    // Direct2D / DirectWrite resources (RAII ComPtr)
     Microsoft::WRL::ComPtr<ID2D1Factory> d2dFactory_;
     Microsoft::WRL::ComPtr<IDWriteFactory> dwriteFactory_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> uiTextFormat_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> smallBtnFormat_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> monoTextFormat_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> badgeTextFormat_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> centerTextFormat_;
@@ -157,21 +197,32 @@ private:
     Microsoft::WRL::ComPtr<ID2D1HwndRenderTarget> renderTarget_;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brush_;
 
-    // Audio data & playback engine
+    // Audio data, undo stack & playback engine
     LoadState loadState_ = LoadState::Empty;
     std::wstring currentPath_;
     std::wstring statusMessage_;
     std::shared_ptr<const ableton_core::AudioBuffer> audioBuffer_;
+    std::vector<std::shared_ptr<const ableton_core::AudioBuffer>> undoStack_;
+    bool hasUnsavedEdits_ = false;
     WasapiPlayer player_;
 
-    // Viewport state (frame range visible across canvas width)
+    // Toast feedback banner
+    std::wstring toastMessage_;
+    bool toastIsError_ = false;
+
+    // Viewport & selection state
     double viewStartFrame_ = 0.0;
     double viewEndFrame_ = 0.0;
+    bool snapToZeroCrossing_ = true;
+    bool hasSelection_ = false;
+    uint64_t selStartFrame_ = 0;
+    uint64_t selEndFrame_ = 0;
 
     // Pointer interaction state
-    HitTarget hoveredTarget_ = HitTarget::None;
-    bool scrubbing_ = false;
-    bool panning_ = false;
+    ButtonId hoveredButton_ = ButtonId::None;
+    PointerMode pointerMode_ = PointerMode::None;
+    POINT dragAnchorPx_{0, 0};
+    uint64_t selectAnchorFrame_ = 0;
     int lastPanX_ = 0;
 
     // Background load worker synchronization

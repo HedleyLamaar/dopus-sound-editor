@@ -4,6 +4,7 @@
 
 #include <windows.h>
 #include <commdlg.h>
+#include <ole2.h>
 #include <shellapi.h>
 
 #include <algorithm>
@@ -130,7 +131,8 @@ LRESULT CALLBACK SandboxWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdShow) {
     ::SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    ableton_core::CoInitGuard coInit(COINIT_APARTMENTTHREADED);
+    const HRESULT oleHr = ::OleInitialize(nullptr);
+    const bool oleInitialized = (oleHr == S_OK || oleHr == S_FALSE);
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
@@ -187,5 +189,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
     }
 
     viewer::WaveformWindow::UnregisterWindowClass(hInstance);
+    if (oleInitialized) {
+        ::OleUninitialize();
+    }
     return static_cast<int>(msg.wParam);
 }

@@ -1,4 +1,5 @@
 #include "viewer/waveform_window.h"
+#include "viewer/ole_drag_drop.h"
 
 #include <windowsx.h>
 
@@ -15,6 +16,8 @@ using Microsoft::WRL::ComPtr;
 namespace {
 
 constexpr wchar_t kWindowClassName[] = L"DOpusAbletonWaveformViewClass";
+constexpr float kEdgeHitDip = 6.0f;
+constexpr size_t kMaxUndoDepth = 16;
 
 std::wstring FormatTimecode(double seconds) {
     if (seconds < 0.0 || !std::isfinite(seconds)) {
@@ -63,6 +66,22 @@ bool PointInRect(float x, float y, const D2D1_RECT_F& r) noexcept {
     return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
 }
 
+std::wstring EnsureWavOutputPath(std::wstring_view originalPath) {
+    const size_t dot = originalPath.find_last_of(L'.');
+    const size_t slash = originalPath.find_last_of(L"\\/");
+    if (dot != std::wstring_view::npos && (slash == std::wstring_view::npos || dot > slash)) {
+        std::wstring ext(originalPath.substr(dot));
+        for (wchar_t& ch : ext) {
+            ch = static_cast<wchar_t>(std::towlower(ch));
+        }
+        if (ext == L".wav" || ext == L".wave") {
+            return std::wstring(originalPath);
+        }
+        return std::wstring(originalPath.substr(0, dot)) + L"_edited.wav";
+    }
+    return std::wstring(originalPath) + L".wav";
+}
+
 } // namespace
 
 bool WaveformWindow::RegisterWindowClass(HINSTANCE instance) noexcept {
@@ -77,7 +96,7 @@ bool WaveformWindow::RegisterWindowClass(HINSTANCE instance) noexcept {
     wc.lpfnWndProc = &WaveformWindow::StaticWndProc;
     wc.hInstance = instance;
     wc.hCursor = ::LoadCursorW(nullptr, IDC_ARROW);
-    wc.hbrBackground = nullptr; // Direct2D paints the entire client area (prevents flicker).
+    wc.hbrBackground = nullptr;
     wc.lpszClassName = kWindowClassName;
 
     return ::RegisterClassExW(&wc) != 0;
@@ -123,7 +142,6 @@ HWND WaveformWindow::Create(
         return nullptr;
     }
 
-    // Ownership transferred to the HWND (freed deterministically in WM_NCDESTROY).
     controller.release();
     return hwnd;
 }
@@ -146,6 +164,13 @@ void WaveformWindow::LoadFileAsync(std::wstring_view filePath) {
     SyncPlaybackTimer(false);
 
     audioBuffer_.reset();
+    undoStack_.clear();
+    hasUnsavedEdits_ = false;
+    hasSelection_ = false;
+    selStartFrame_ = 0;
+    selEndFrame_ = 0;
+    toastMessage_.clear();
+
     currentPath_.assign(filePath);
     statusMessage_ = L"Loading audio...";
     loadState_ = LoadState::Loading;
@@ -189,8 +214,14 @@ void WaveformWindow::Clear() {
     SyncPlaybackTimer(false);
 
     audioBuffer_.reset();
+    undoStack_.clear();
+    hasUnsavedEdits_ = false;
+    hasSelection_ = false;
+    selStartFrame_ = 0;
+    selEndFrame_ = 0;
     currentPath_.clear();
     statusMessage_.clear();
+    toastMessage_.clear();
     loadState_ = LoadState::Empty;
     viewStartFrame_ = 0.0;
     viewEndFrame_ = 0.0;
@@ -235,6 +266,7 @@ void WaveformWindow::ApplyPendingLoadResult() {
         audioBuffer_ = std::move(delivery->result.buffer);
         loadState_ = LoadState::Ready;
         statusMessage_.clear();
+        ClearSelection();
         ResetViewRange();
         player_.SetBuffer(audioBuffer_);
     } else {
@@ -256,9 +288,258 @@ void WaveformWindow::SyncPlaybackTimer(bool playing) {
         return;
     }
     if (playing) {
-        ::SetTimer(hwnd_, kPlayheadTimerId, 16, nullptr); // ~60 Hz playhead refresh
+        ::SetTimer(hwnd_, kPlayheadTimerId, 16, nullptr);
     } else {
         ::KillTimer(hwnd_, kPlayheadTimerId);
+    }
+}
+
+void WaveformWindow::ShowToast(std::wstring message, bool isError) {
+    toastMessage_ = std::move(message);
+    toastIsError_ = isError;
+    if (hwnd_ != nullptr && ::IsWindow(hwnd_)) {
+        ::SetTimer(hwnd_, kToastTimerId, 3200, nullptr);
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void WaveformWindow::ClearSelection() noexcept {
+    hasSelection_ = false;
+    selStartFrame_ = 0;
+    selEndFrame_ = 0;
+    SyncPlayerRegion();
+}
+
+void WaveformWindow::SetSelectionFrames(uint64_t a, uint64_t b, bool applyZeroCrossingSnap) noexcept {
+    if (!audioBuffer_ || audioBuffer_->frameCount < 2) {
+        ClearSelection();
+        return;
+    }
+
+    uint64_t lo = std::min(a, b);
+    uint64_t hi = std::max(a, b);
+    lo = std::min<uint64_t>(lo, audioBuffer_->frameCount - 1);
+    hi = std::min<uint64_t>(hi, audioBuffer_->frameCount);
+
+    if (applyZeroCrossingSnap && snapToZeroCrossing_) {
+        lo = ableton_core::SnapToZeroCrossing(*audioBuffer_, lo, 256);
+        if (hi > 0 && hi < audioBuffer_->frameCount) {
+            hi = ableton_core::SnapToZeroCrossing(*audioBuffer_, hi, 256);
+        }
+        if (hi < lo) {
+            std::swap(lo, hi);
+        }
+    }
+
+    if (hi <= lo + 8) {
+        ClearSelection();
+        return;
+    }
+
+    hasSelection_ = true;
+    selStartFrame_ = lo;
+    selEndFrame_ = hi;
+    SyncPlayerRegion();
+}
+
+void WaveformWindow::SyncPlayerRegion() noexcept {
+    if (HasSelection()) {
+        player_.SetPlayRegion(selStartFrame_, selEndFrame_);
+    } else {
+        player_.SetPlayRegion(0, 0);
+    }
+}
+
+void WaveformWindow::ApplyDspResult(ableton_core::DspResult result, bool clearSelectionAfter) {
+    if (!result.Ok()) {
+        ShowToast(result.message.empty() ? L"DSP operation skipped." : result.message, true);
+        return;
+    }
+
+    if (audioBuffer_) {
+        if (undoStack_.size() >= kMaxUndoDepth) {
+            undoStack_.erase(undoStack_.begin());
+        }
+        undoStack_.push_back(audioBuffer_);
+    }
+
+    const bool wasPlaying = player_.IsPlaying();
+    audioBuffer_ = std::move(result.buffer);
+    hasUnsavedEdits_ = true;
+
+    if (clearSelectionAfter || !HasSelection() || selEndFrame_ > audioBuffer_->frameCount) {
+        hasSelection_ = false;
+        selStartFrame_ = 0;
+        selEndFrame_ = 0;
+        ResetViewRange();
+    }
+
+    player_.SetBuffer(audioBuffer_);
+    SyncPlayerRegion();
+    if (wasPlaying) {
+        player_.Play();
+    }
+
+    ShowToast(result.message, false);
+}
+
+void WaveformWindow::PerformUndo() {
+    if (undoStack_.empty()) {
+        return;
+    }
+
+    audioBuffer_ = std::move(undoStack_.back());
+    undoStack_.pop_back();
+    hasUnsavedEdits_ = !undoStack_.empty();
+
+    ClearSelection();
+    ResetViewRange();
+    player_.SetBuffer(audioBuffer_);
+    ShowToast(L"Undid last edit", false);
+}
+
+void WaveformWindow::PerformSaveAtomic() {
+    if (!audioBuffer_ || currentPath_.empty()) {
+        return;
+    }
+
+    const std::wstring targetPath = EnsureWavOutputPath(currentPath_);
+    std::wstring err;
+    if (!ableton_core::SaveAudioWavAtomic(*audioBuffer_, targetPath, err)) {
+        ShowToast(err, true);
+        return;
+    }
+
+    hasUnsavedEdits_ = false;
+    if (targetPath != currentPath_) {
+        ShowToast(L"Saved edited copy as WAV", false);
+    } else {
+        ShowToast(L"Saved WAV atomically", false);
+    }
+}
+
+void WaveformWindow::PerformSplitStereo() {
+    if (!audioBuffer_ || audioBuffer_->channels < 2) {
+        ShowToast(L"Split L/R requires stereo audio", true);
+        return;
+    }
+
+    const auto splitRes = ableton_core::SplitStereoToDualMonoFiles(*audioBuffer_);
+    if (!splitRes.ok) {
+        ShowToast(splitRes.errorMessage, true);
+        return;
+    }
+
+    ShowToast(L"Exported _L.wav & _R.wav", false);
+}
+
+void WaveformWindow::BeginDragSelectionToAbleton() {
+    if (!audioBuffer_ || loadState_ != LoadState::Ready) {
+        return;
+    }
+
+    const uint64_t startF = HasSelection() ? selStartFrame_ : 0;
+    const uint64_t endF = HasSelection() ? selEndFrame_ : audioBuffer_->frameCount;
+    const bool microFade = HasSelection();
+
+    std::wstring err;
+    const std::wstring bouncePath = ableton_core::BounceSelectionToTempWav(
+        *audioBuffer_,
+        startF,
+        endF,
+        microFade,
+        err);
+
+    if (bouncePath.empty()) {
+        ShowToast(err.empty() ? L"Failed to bounce temp WAV." : err, true);
+        return;
+    }
+
+    if (::GetCapture() == hwnd_) {
+        ::ReleaseCapture();
+    }
+    pointerMode_ = PointerMode::None;
+
+    const DragDropOutcome outcome = StartOleFileDragDrop(bouncePath);
+    if (outcome == DragDropOutcome::Dropped) {
+        ShowToast(HasSelection() ? L"Dropped slice (.wav)" : L"Dropped sample (.wav)", false);
+    } else if (outcome == DragDropOutcome::Failed) {
+        ShowToast(L"Drag-and-drop failed", true);
+    }
+}
+
+void WaveformWindow::ExecuteButtonAction(ButtonId id, bool shiftHeld) {
+    if (loadState_ != LoadState::Ready || !audioBuffer_) {
+        return;
+    }
+
+    const uint64_t selA = HasSelection() ? selStartFrame_ : 0;
+    const uint64_t selB = HasSelection() ? selEndFrame_ : 0;
+
+    switch (id) {
+        case ButtonId::Play:
+            player_.TogglePlayPause();
+            ::InvalidateRect(hwnd_, nullptr, FALSE);
+            break;
+
+        case ButtonId::Loop:
+            player_.SetLoopEnabled(!player_.IsLoopEnabled());
+            ::InvalidateRect(hwnd_, nullptr, FALSE);
+            break;
+
+        case ButtonId::Snap:
+            snapToZeroCrossing_ = !snapToZeroCrossing_;
+            ShowToast(snapToZeroCrossing_ ? L"Zero-crossing snap: ON" : L"Zero-crossing snap: OFF", false);
+            break;
+
+        case ButtonId::DspTrim:
+            if (HasSelection()) {
+                ApplyDspResult(ableton_core::DspTrimToSelection(*audioBuffer_, selStartFrame_, selEndFrame_), true);
+            } else {
+                ShowToast(L"Drag on waveform to select a region first", true);
+            }
+            break;
+
+        case ButtonId::DspStrip:
+            ApplyDspResult(ableton_core::DspStripSilence(*audioBuffer_, -48.0f, 5.0f), true);
+            break;
+
+        case ButtonId::DspNormalize: {
+            const float targetDb = shiftHeld ? -3.0f : -0.1f;
+            ApplyDspResult(ableton_core::DspNormalizePeak(*audioBuffer_, targetDb, selA, selB), false);
+            break;
+        }
+
+        case ButtonId::DspDcOffset:
+            ApplyDspResult(ableton_core::DspRemoveDcOffset(*audioBuffer_, selA, selB), false);
+            break;
+
+        case ButtonId::DspSplitLR:
+            PerformSplitStereo();
+            break;
+
+        case ButtonId::DspMono:
+            ApplyDspResult(ableton_core::DspSumToMono(*audioBuffer_), false);
+            break;
+
+        case ButtonId::DspReverse:
+            ApplyDspResult(ableton_core::DspReverse(*audioBuffer_, selA, selB), false);
+            break;
+
+        case ButtonId::DspMicroFade:
+            ApplyDspResult(ableton_core::DspApplyMicroFades(*audioBuffer_, 3.0f, selA, selB), false);
+            break;
+
+        case ButtonId::Undo:
+            PerformUndo();
+            break;
+
+        case ButtonId::Save:
+            PerformSaveAtomic();
+            break;
+
+        default:
+            break;
     }
 }
 
@@ -280,7 +561,6 @@ LRESULT CALLBACK WaveformWindow::StaticWndProc(HWND hwnd, UINT msg, WPARAM wPara
 
     if (msg == WM_NCDESTROY) {
         ::SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-        // Reclaim ownership via unique_ptr for deterministic RAII cleanup.
         std::unique_ptr<WaveformWindow> owned(self);
         owned->hwnd_ = nullptr;
         return ::DefWindowProcW(hwnd, msg, wParam, lParam);
@@ -301,6 +581,7 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_CREATE: {
             UpdateDpi(::GetDpiForWindow(hwnd_));
             EnsureDeviceIndependentResources();
+            ableton_core::CleanupOldTempBounces(24);
             player_.SetStateCallback([hwnd = hwnd_](bool isPlaying) {
                 if (hwnd != nullptr && ::IsWindow(hwnd)) {
                     ::PostMessageW(hwnd, kMsgPlaybackState, isPlaying ? 1u : 0u, 0);
@@ -314,12 +595,13 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             player_.SetStateCallback(nullptr);
             player_.Stop();
             SyncPlaybackTimer(false);
+            ::KillTimer(hwnd_, kToastTimerId);
             DiscardDeviceResources();
             return 0;
         }
 
         case WM_ERASEBKGND:
-            return 1; // Direct2D handles full background fill.
+            return 1;
 
         case WM_SIZE: {
             const UINT width = LOWORD(lParam);
@@ -362,6 +644,12 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 ::InvalidateRect(hwnd_, nullptr, FALSE);
                 return 0;
             }
+            if (wParam == kToastTimerId) {
+                ::KillTimer(hwnd_, kToastTimerId);
+                toastMessage_.clear();
+                ::InvalidateRect(hwnd_, nullptr, FALSE);
+                return 0;
+            }
             break;
         }
 
@@ -379,34 +667,97 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case WM_LBUTTONDOWN: {
             ::SetFocus(hwnd_);
-            const float x = PxToDip(GET_X_LPARAM(lParam));
-            const float y = PxToDip(GET_Y_LPARAM(lParam));
-            const LayoutMetrics layout = ComputeLayout();
-            const HitTarget hit = HitTest(x, y, layout);
+            const int pxX = GET_X_LPARAM(lParam);
+            const int pxY = GET_Y_LPARAM(lParam);
+            const float x = PxToDip(pxX);
+            const float y = PxToDip(pxY);
+            const bool shiftHeld = (wParam & MK_SHIFT) != 0;
+            const bool altHeld = (::GetKeyState(VK_MENU) & 0x8000) != 0;
 
-            if (hit == HitTarget::PlayButton) {
+            const LayoutMetrics layout = ComputeLayout();
+            const ButtonId btn = HitTestButton(x, y, layout);
+
+            if (btn == ButtonId::DragToLive) {
                 if (loadState_ == LoadState::Ready) {
-                    player_.TogglePlayPause();
-                    ::InvalidateRect(hwnd_, nullptr, FALSE);
+                    pointerMode_ = PointerMode::PendingDragToLive;
+                    dragAnchorPx_ = POINT{pxX, pxY};
+                    ::SetCapture(hwnd_);
                 }
-            } else if (hit == HitTarget::LoopButton) {
-                player_.SetLoopEnabled(!player_.IsLoopEnabled());
-                ::InvalidateRect(hwnd_, nullptr, FALSE);
-            } else if (hit == HitTarget::WaveformCanvas && loadState_ == LoadState::Ready) {
-                scrubbing_ = true;
+                return 0;
+            }
+
+            if (btn != ButtonId::None) {
+                ExecuteButtonAction(btn, shiftHeld);
+                return 0;
+            }
+
+            if ((PointInRect(x, y, layout.canvasRect) || PointInRect(x, y, layout.rulerRect)) &&
+                loadState_ == LoadState::Ready && audioBuffer_) {
+                // Alt+Drag anywhere inside the selection starts OLE drag straight to Ableton Live 12.
+                if (altHeld && HasSelection()) {
+                    const float x0 = FrameToDipX(selStartFrame_, layout.canvasRect);
+                    const float x1 = FrameToDipX(selEndFrame_, layout.canvasRect);
+                    if (x >= x0 && x <= x1) {
+                        pointerMode_ = PointerMode::PendingDragToLive;
+                        dragAnchorPx_ = POINT{pxX, pxY};
+                        ::SetCapture(hwnd_);
+                        return 0;
+                    }
+                }
+
+                // Check if dragging left or right selection boundary handle.
+                bool isStartEdge = false;
+                if (IsNearSelectionEdge(x, layout.canvasRect, isStartEdge)) {
+                    pointerMode_ = isStartEdge ? PointerMode::DraggingSelStart : PointerMode::DraggingSelEnd;
+                    ::SetCapture(hwnd_);
+                    return 0;
+                }
+
+                // Start a potential click-to-seek OR click-and-drag region selection.
+                pointerMode_ = PointerMode::PendingSelectOrSeek;
+                dragAnchorPx_ = POINT{pxX, pxY};
+                selectAnchorFrame_ = DipXToFrame(x, layout.canvasRect);
                 ::SetCapture(hwnd_);
-                player_.SeekToFrame(DipXToFrame(x, layout.canvasRect));
-                ::InvalidateRect(hwnd_, nullptr, FALSE);
             }
             return 0;
         }
 
         case WM_LBUTTONUP: {
-            if (scrubbing_) {
-                scrubbing_ = false;
-                if (::GetCapture() == hwnd_) {
-                    ::ReleaseCapture();
+            const int pxX = GET_X_LPARAM(lParam);
+            const float x = PxToDip(pxX);
+            const LayoutMetrics layout = ComputeLayout();
+
+            if (pointerMode_ == PointerMode::PendingSelectOrSeek && loadState_ == LoadState::Ready) {
+                // Plain click without dragging: clear selection and seek playhead.
+                ClearSelection();
+                player_.SeekToFrame(DipXToFrame(x, layout.canvasRect));
+                ::InvalidateRect(hwnd_, nullptr, FALSE);
+            } else if (pointerMode_ == PointerMode::Selecting ||
+                       pointerMode_ == PointerMode::DraggingSelStart ||
+                       pointerMode_ == PointerMode::DraggingSelEnd) {
+                if (HasSelection()) {
+                    player_.SeekToFrame(selStartFrame_);
                 }
+                ::InvalidateRect(hwnd_, nullptr, FALSE);
+            } else if (pointerMode_ == PointerMode::PendingDragToLive) {
+                ShowToast(L"Hold & drag 'DRAG -> LIVE' onto Ableton Live 12", false);
+            }
+
+            pointerMode_ = PointerMode::None;
+            if (::GetCapture() == hwnd_) {
+                ::ReleaseCapture();
+            }
+            return 0;
+        }
+
+        case WM_RBUTTONDOWN: {
+            // Right-click NORM button normalizes to -3.0 dBFS as a quick shortcut.
+            const float x = PxToDip(GET_X_LPARAM(lParam));
+            const float y = PxToDip(GET_Y_LPARAM(lParam));
+            const LayoutMetrics layout = ComputeLayout();
+            if (HitTestButton(x, y, layout) == ButtonId::DspNormalize) {
+                ExecuteButtonAction(ButtonId::DspNormalize, true);
+                return 0;
             }
             return 0;
         }
@@ -415,7 +766,7 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             const float x = PxToDip(GET_X_LPARAM(lParam));
             const float y = PxToDip(GET_Y_LPARAM(lParam));
             const LayoutMetrics layout = ComputeLayout();
-            if (HitTest(x, y, layout) == HitTarget::WaveformCanvas && loadState_ == LoadState::Ready) {
+            if (PointInRect(x, y, layout.canvasRect) && loadState_ == LoadState::Ready) {
                 ResetViewRange();
                 ::InvalidateRect(hwnd_, nullptr, FALSE);
             }
@@ -425,7 +776,7 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_MBUTTONDOWN: {
             if (loadState_ == LoadState::Ready) {
                 ::SetFocus(hwnd_);
-                panning_ = true;
+                pointerMode_ = PointerMode::Panning;
                 lastPanX_ = GET_X_LPARAM(lParam);
                 ::SetCapture(hwnd_);
             }
@@ -433,8 +784,8 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         }
 
         case WM_MBUTTONUP: {
-            if (panning_) {
-                panning_ = false;
+            if (pointerMode_ == PointerMode::Panning) {
+                pointerMode_ = PointerMode::None;
                 if (::GetCapture() == hwnd_) {
                     ::ReleaseCapture();
                 }
@@ -449,13 +800,48 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             const float y = PxToDip(pxY);
             const LayoutMetrics layout = ComputeLayout();
 
-            if (scrubbing_ && loadState_ == LoadState::Ready) {
-                player_.SeekToFrame(DipXToFrame(x, layout.canvasRect));
+            if (pointerMode_ == PointerMode::PendingDragToLive) {
+                const int dx = std::abs(pxX - dragAnchorPx_.x);
+                const int dy = std::abs(pxY - dragAnchorPx_.y);
+                const int dragThreshX = ::GetSystemMetrics(SM_CXDRAG);
+                const int dragThreshY = ::GetSystemMetrics(SM_CYDRAG);
+                if (dx >= dragThreshX || dy >= dragThreshY) {
+                    BeginDragSelectionToAbleton();
+                }
+                return 0;
+            }
+
+            if (pointerMode_ == PointerMode::PendingSelectOrSeek) {
+                const int dx = std::abs(pxX - dragAnchorPx_.x);
+                if (dx >= 4) {
+                    pointerMode_ = PointerMode::Selecting;
+                } else {
+                    return 0;
+                }
+            }
+
+            if (pointerMode_ == PointerMode::Selecting && loadState_ == LoadState::Ready) {
+                const uint64_t curFrame = DipXToFrame(x, layout.canvasRect);
+                SetSelectionFrames(selectAnchorFrame_, curFrame, true);
                 ::InvalidateRect(hwnd_, nullptr, FALSE);
                 return 0;
             }
 
-            if (panning_ && loadState_ == LoadState::Ready) {
+            if (pointerMode_ == PointerMode::DraggingSelStart && loadState_ == LoadState::Ready) {
+                const uint64_t curFrame = DipXToFrame(x, layout.canvasRect);
+                SetSelectionFrames(curFrame, selEndFrame_, true);
+                ::InvalidateRect(hwnd_, nullptr, FALSE);
+                return 0;
+            }
+
+            if (pointerMode_ == PointerMode::DraggingSelEnd && loadState_ == LoadState::Ready) {
+                const uint64_t curFrame = DipXToFrame(x, layout.canvasRect);
+                SetSelectionFrames(selStartFrame_, curFrame, true);
+                ::InvalidateRect(hwnd_, nullptr, FALSE);
+                return 0;
+            }
+
+            if (pointerMode_ == PointerMode::Panning && loadState_ == LoadState::Ready) {
                 const float deltaDip = PxToDip(pxX - lastPanX_);
                 lastPanX_ = pxX;
                 PanByDipDelta(deltaDip);
@@ -463,9 +849,19 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 return 0;
             }
 
-            const HitTarget hit = HitTest(x, y, layout);
-            if (hit != hoveredTarget_) {
-                hoveredTarget_ = hit;
+            // Update cursor shape when hovering selection edges
+            bool dummyStart = false;
+            if (loadState_ == LoadState::Ready &&
+                PointInRect(x, y, layout.canvasRect) &&
+                IsNearSelectionEdge(x, layout.canvasRect, dummyStart)) {
+                ::SetCursor(::LoadCursorW(nullptr, IDC_SIZEWE));
+            } else {
+                ::SetCursor(::LoadCursorW(nullptr, IDC_ARROW));
+            }
+
+            const ButtonId btn = HitTestButton(x, y, layout);
+            if (btn != hoveredButton_) {
+                hoveredButton_ = btn;
                 ::InvalidateRect(hwnd_, nullptr, FALSE);
             }
             return 0;
@@ -499,6 +895,17 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             if (loadState_ != LoadState::Ready) {
                 return 0;
             }
+            const bool ctrlHeld = (::GetKeyState(VK_CONTROL) & 0x8000) != 0;
+
+            if (ctrlHeld && wParam == 'Z') {
+                PerformUndo();
+                return 0;
+            }
+            if (ctrlHeld && wParam == 'S') {
+                PerformSaveAtomic();
+                return 0;
+            }
+
             switch (wParam) {
                 case VK_SPACE:
                     player_.TogglePlayPause();
@@ -508,8 +915,15 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                     player_.SetLoopEnabled(!player_.IsLoopEnabled());
                     ::InvalidateRect(hwnd_, nullptr, FALSE);
                     return 0;
+                case 'Z':
+                    ExecuteButtonAction(ButtonId::Snap, false);
+                    return 0;
+                case VK_ESCAPE:
+                    ClearSelection();
+                    ::InvalidateRect(hwnd_, nullptr, FALSE);
+                    return 0;
                 case VK_HOME:
-                    player_.SeekToFrame(0);
+                    player_.SeekToFrame(HasSelection() ? selStartFrame_ : 0);
                     ::InvalidateRect(hwnd_, nullptr, FALSE);
                     return 0;
                 case '0':
@@ -570,51 +984,42 @@ HRESULT WaveformWindow::EnsureDeviceIndependentResources() {
 
     if (!uiTextFormat_) {
         HRESULT hr = dwriteFactory_->CreateTextFormat(
-            L"Segoe UI",
-            nullptr,
-            DWRITE_FONT_WEIGHT_SEMI_BOLD,
-            DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_FONT_STRETCH_NORMAL,
-            12.0f,
-            L"en-US",
-            &uiTextFormat_);
-        if (FAILED(hr)) {
-            return hr;
-        }
+            L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+            11.5f, L"en-US", &uiTextFormat_);
+        if (FAILED(hr)) return hr;
         uiTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        uiTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
         uiTextFormat_->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+    }
+
+    if (!smallBtnFormat_) {
+        HRESULT hr = dwriteFactory_->CreateTextFormat(
+            L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+            10.5f, L"en-US", &smallBtnFormat_);
+        if (FAILED(hr)) return hr;
+        smallBtnFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        smallBtnFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        smallBtnFormat_->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
     }
 
     if (!monoTextFormat_) {
         HRESULT hr = dwriteFactory_->CreateTextFormat(
-            L"Consolas",
-            nullptr,
-            DWRITE_FONT_WEIGHT_REGULAR,
-            DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_FONT_STRETCH_NORMAL,
-            11.5f,
-            L"en-US",
-            &monoTextFormat_);
-        if (FAILED(hr)) {
-            return hr;
-        }
+            L"Consolas", nullptr, DWRITE_FONT_WEIGHT_REGULAR,
+            DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+            11.0f, L"en-US", &monoTextFormat_);
+        if (FAILED(hr)) return hr;
         monoTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         monoTextFormat_->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
     }
 
     if (!badgeTextFormat_) {
         HRESULT hr = dwriteFactory_->CreateTextFormat(
-            L"Segoe UI",
-            nullptr,
-            DWRITE_FONT_WEIGHT_REGULAR,
-            DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_FONT_STRETCH_NORMAL,
-            11.0f,
-            L"en-US",
-            &badgeTextFormat_);
-        if (FAILED(hr)) {
-            return hr;
-        }
+            L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_REGULAR,
+            DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+            11.0f, L"en-US", &badgeTextFormat_);
+        if (FAILED(hr)) return hr;
         badgeTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         badgeTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
         badgeTextFormat_->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
@@ -622,17 +1027,10 @@ HRESULT WaveformWindow::EnsureDeviceIndependentResources() {
 
     if (!centerTextFormat_) {
         HRESULT hr = dwriteFactory_->CreateTextFormat(
-            L"Segoe UI",
-            nullptr,
-            DWRITE_FONT_WEIGHT_NORMAL,
-            DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_FONT_STRETCH_NORMAL,
-            13.0f,
-            L"en-US",
-            &centerTextFormat_);
-        if (FAILED(hr)) {
-            return hr;
-        }
+            L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+            13.0f, L"en-US", &centerTextFormat_);
+        if (FAILED(hr)) return hr;
         centerTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         centerTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
     }
@@ -687,7 +1085,7 @@ void WaveformWindow::UpdateDpi(UINT newDpi) noexcept {
     dpi_ = (newDpi > 0) ? static_cast<float>(newDpi) : 96.0f;
 }
 
-WaveformWindow::LayoutMetrics WaveformWindow::ComputeLayout() const noexcept {
+WaveformWindow::LayoutMetrics WaveformWindow::ComputeLayout() const {
     LayoutMetrics m{};
     RECT rc{};
     if (hwnd_ != nullptr) {
@@ -697,21 +1095,80 @@ WaveformWindow::LayoutMetrics WaveformWindow::ComputeLayout() const noexcept {
     const float h = std::max(1.0f, PxToDip(rc.bottom - rc.top));
 
     constexpr float kPad = 8.0f;
-    const float toolbarH = compactPreviewMode_ ? 36.0f : 42.0f;
+    const float row1H = compactPreviewMode_ ? 34.0f : 38.0f;
+    const float row2H = compactPreviewMode_ ? 30.0f : 32.0f;
     constexpr float kRulerH = 20.0f;
 
     m.clientRect = D2D1::RectF(0.0f, 0.0f, w, h);
-    m.toolbarRect = D2D1::RectF(0.0f, 0.0f, w, toolbarH);
+    m.transportBarRect = D2D1::RectF(0.0f, 0.0f, w, row1H);
+    m.dspBarRect = D2D1::RectF(0.0f, row1H, w, row1H + row2H);
 
-    const float btnH = toolbarH - 12.0f;
-    const float btnTop = 6.0f;
-    m.playBtnRect = D2D1::RectF(kPad, btnTop, kPad + 58.0f, btnTop + btnH);
-    m.loopBtnRect = D2D1::RectF(m.playBtnRect.right + 6.0f, btnTop, m.playBtnRect.right + 58.0f, btnTop + btnH);
+    const bool ready = (loadState_ == LoadState::Ready && audioBuffer_ != nullptr);
+    const bool stereo = ready && (audioBuffer_->channels >= 2);
+    const bool hasSel = ready && HasSelection();
 
-    m.timeTextRect = D2D1::RectF(m.loopBtnRect.right + 12.0f, 0.0f, m.loopBtnRect.right + 150.0f, toolbarH);
-    m.specTextRect = D2D1::RectF(std::min(m.timeTextRect.right + 8.0f, w - kPad), 0.0f, w - kPad, toolbarH);
+    // Row 1: Transport & Drag-to-Ableton buttons
+    float x = kPad;
+    const float r1Top = 5.0f;
+    const float r1Bot = row1H - 5.0f;
 
-    const float contentTop = toolbarH + kPad;
+    auto addRow1Btn = [&](ButtonId id, float width, std::wstring label, bool active, bool enabled, bool isDragPill = false) {
+        m.buttons.push_back(ToolbarButton{
+            id,
+            D2D1::RectF(x, r1Top, x + width, r1Bot),
+            std::move(label),
+            active,
+            enabled,
+            isDragPill,
+            false
+        });
+        x += width + 5.0f;
+    };
+
+    addRow1Btn(ButtonId::Play, 54.0f, player_.IsPlaying() ? L"PAUSE" : L"PLAY", player_.IsPlaying(), ready);
+    addRow1Btn(ButtonId::Loop, 46.0f, L"LOOP", player_.IsLoopEnabled(), ready);
+    addRow1Btn(ButtonId::Snap, 48.0f, L"SNAP", snapToZeroCrossing_, ready);
+    addRow1Btn(ButtonId::DragToLive, 90.0f, L"DRAG -> LIVE", false, ready, true);
+
+    m.timeTextRect = D2D1::RectF(x + 6.0f, 0.0f, std::min(x + 210.0f, w - kPad), row1H);
+    m.specTextRect = D2D1::RectF(std::min(m.timeTextRect.right + 6.0f, w - kPad), 0.0f, w - kPad, row1H);
+
+    // Row 2: Quick DSP Toolbar + Undo / Save
+    float dx = kPad;
+    const float r2Top = row1H + 4.0f;
+    const float r2Bot = row1H + row2H - 4.0f;
+
+    auto addDspBtn = [&](ButtonId id, float width, std::wstring label, bool enabled, bool accent = false) {
+        if (dx + width > w - kPad) {
+            return;
+        }
+        m.buttons.push_back(ToolbarButton{
+            id,
+            D2D1::RectF(dx, r2Top, dx + width, r2Bot),
+            std::move(label),
+            false,
+            enabled,
+            false,
+            accent
+        });
+        dx += width + 4.0f;
+    };
+
+    addDspBtn(ButtonId::DspTrim, 42.0f, L"TRIM", hasSel);
+    addDspBtn(ButtonId::DspStrip, 46.0f, L"STRIP", ready);
+    addDspBtn(ButtonId::DspNormalize, 46.0f, L"NORM", ready);
+    addDspBtn(ButtonId::DspDcOffset, 30.0f, L"DC", ready);
+    addDspBtn(ButtonId::DspSplitLR, 60.0f, L"SPLIT L/R", stereo);
+    addDspBtn(ButtonId::DspMono, 44.0f, L"MONO", stereo);
+    addDspBtn(ButtonId::DspReverse, 36.0f, L"REV", ready);
+    addDspBtn(ButtonId::DspMicroFade, 42.0f, L"FADE", ready);
+    dx += 6.0f;
+    addDspBtn(ButtonId::Undo, 44.0f, L"UNDO", ready && !undoStack_.empty());
+    addDspBtn(ButtonId::Save, 44.0f, L"SAVE", ready && hasUnsavedEdits_, hasUnsavedEdits_);
+
+    m.toastTextRect = D2D1::RectF(std::min(dx + 6.0f, w - kPad), row1H, w - kPad, row1H + row2H);
+
+    const float contentTop = row1H + row2H + kPad;
     const float contentBottom = std::max(contentTop + kRulerH + 16.0f, h - kPad);
 
     m.rulerRect = D2D1::RectF(kPad, contentTop, std::max(kPad + 1.0f, w - kPad), contentTop + kRulerH);
@@ -719,20 +1176,37 @@ WaveformWindow::LayoutMetrics WaveformWindow::ComputeLayout() const noexcept {
     return m;
 }
 
-WaveformWindow::HitTarget WaveformWindow::HitTest(
+WaveformWindow::ButtonId WaveformWindow::HitTestButton(
     float dipX,
     float dipY,
     const LayoutMetrics& layout) const noexcept {
-    if (PointInRect(dipX, dipY, layout.playBtnRect)) {
-        return HitTarget::PlayButton;
+    for (const auto& btn : layout.buttons) {
+        if (btn.enabled && PointInRect(dipX, dipY, btn.rect)) {
+            return btn.id;
+        }
     }
-    if (PointInRect(dipX, dipY, layout.loopBtnRect)) {
-        return HitTarget::LoopButton;
+    return ButtonId::None;
+}
+
+bool WaveformWindow::IsNearSelectionEdge(
+    float dipX,
+    const D2D1_RECT_F& canvas,
+    bool& outIsStart) const noexcept {
+    if (!HasSelection()) {
+        return false;
     }
-    if (PointInRect(dipX, dipY, layout.canvasRect) || PointInRect(dipX, dipY, layout.rulerRect)) {
-        return HitTarget::WaveformCanvas;
+    const float x0 = FrameToDipX(selStartFrame_, canvas);
+    const float x1 = FrameToDipX(selEndFrame_, canvas);
+
+    if (std::fabs(dipX - x0) <= kEdgeHitDip) {
+        outIsStart = true;
+        return true;
     }
-    return HitTarget::None;
+    if (std::fabs(dipX - x1) <= kEdgeHitDip) {
+        outIsStart = false;
+        return true;
+    }
+    return false;
 }
 
 void WaveformWindow::ResetViewRange() noexcept {
@@ -823,9 +1297,8 @@ void WaveformWindow::Render() {
     renderTarget_->BeginDraw();
     renderTarget_->Clear(theme_.background);
 
-    DrawToolbar(layout);
+    DrawToolbarBars(layout);
 
-    // Draw outer container for ruler + waveform canvas
     const D2D1_RECT_F outerBox = D2D1::RectF(
         layout.rulerRect.left,
         layout.rulerRect.top,
@@ -843,7 +1316,7 @@ void WaveformWindow::Render() {
     } else if (loadState_ == LoadState::Error) {
         DrawCenterMessage(outerBox, statusMessage_, true);
     } else {
-        DrawCenterMessage(outerBox, L"Select a WAV, FLAC, AIFF, or MP3 sample to inspect and audition.", false);
+        DrawCenterMessage(outerBox, L"Select a WAV, FLAC, AIFF, or MP3 sample to inspect, edit, or drag to Ableton Live 12.", false);
     }
 
     brush_->SetColor(theme_.border);
@@ -855,67 +1328,82 @@ void WaveformWindow::Render() {
     }
 }
 
-void WaveformWindow::DrawToolbar(const LayoutMetrics& layout) {
-    brush_->SetColor(theme_.toolbarBg);
-    renderTarget_->FillRectangle(layout.toolbarRect, brush_.Get());
+void WaveformWindow::DrawButton(const ToolbarButton& btn) {
+    const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(btn.rect, 4.0f, 4.0f);
+    const bool hovered = (hoveredButton_ == btn.id) && btn.enabled;
 
+    D2D1_COLOR_F bg = theme_.buttonBg;
+    D2D1_COLOR_F fg = theme_.textPrimary;
+
+    if (!btn.enabled) {
+        bg = theme_.buttonDisabled;
+        fg = theme_.textDisabled;
+    } else if (btn.isDragPill) {
+        bg = hovered ? theme_.dragPillHover : theme_.dragPillBg;
+        fg = D2D1::ColorF(D2D1::ColorF::White);
+    } else if (btn.active || btn.isAccentAction) {
+        bg = theme_.buttonActive;
+        fg = D2D1::ColorF(D2D1::ColorF::White);
+    } else if (hovered) {
+        bg = theme_.buttonHover;
+    }
+
+    brush_->SetColor(bg);
+    renderTarget_->FillRoundedRectangle(rr, brush_.Get());
+
+    brush_->SetColor(fg);
+    const bool isRow2 = (btn.rect.top >= 30.0f);
+    IDWriteTextFormat* fmt = isRow2 ? smallBtnFormat_.Get() : uiTextFormat_.Get();
+    renderTarget_->DrawTextW(
+        btn.label.c_str(),
+        static_cast<UINT32>(btn.label.size()),
+        fmt,
+        btn.rect,
+        brush_.Get());
+}
+
+void WaveformWindow::DrawToolbarBars(const LayoutMetrics& layout) {
+    // Row 1 background
+    brush_->SetColor(theme_.toolbarBg);
+    renderTarget_->FillRectangle(layout.transportBarRect, brush_.Get());
+
+    // Row 2 background
+    brush_->SetColor(theme_.dspBarBg);
+    renderTarget_->FillRectangle(layout.dspBarRect, brush_.Get());
+
+    // Hairline borders
     brush_->SetColor(theme_.border);
     renderTarget_->DrawLine(
-        D2D1::Point2F(layout.toolbarRect.left, layout.toolbarRect.bottom - 0.5f),
-        D2D1::Point2F(layout.toolbarRect.right, layout.toolbarRect.bottom - 0.5f),
+        D2D1::Point2F(0.0f, layout.transportBarRect.bottom - 0.5f),
+        D2D1::Point2F(layout.transportBarRect.right, layout.transportBarRect.bottom - 0.5f),
+        brush_.Get(),
+        1.0f);
+    renderTarget_->DrawLine(
+        D2D1::Point2F(0.0f, layout.dspBarRect.bottom - 0.5f),
+        D2D1::Point2F(layout.dspBarRect.right, layout.dspBarRect.bottom - 0.5f),
         brush_.Get(),
         1.0f);
 
-    const bool isPlaying = player_.IsPlaying();
-    const bool isLooping = player_.IsLoopEnabled();
-
-    // Play / Pause pill button
-    {
-        const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(layout.playBtnRect, 4.0f, 4.0f);
-        D2D1_COLOR_F bg = isPlaying
-            ? theme_.buttonActive
-            : (hoveredTarget_ == HitTarget::PlayButton ? theme_.buttonHover : theme_.buttonBg);
-        brush_->SetColor(bg);
-        renderTarget_->FillRoundedRectangle(rr, brush_.Get());
-
-        brush_->SetColor(isPlaying ? D2D1::ColorF(D2D1::ColorF::White) : theme_.textPrimary);
-        const std::wstring label = isPlaying ? L"PAUSE" : L"PLAY";
-        uiTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-        renderTarget_->DrawTextW(
-            label.c_str(),
-            static_cast<UINT32>(label.size()),
-            uiTextFormat_.Get(),
-            layout.playBtnRect,
-            brush_.Get());
+    for (const auto& btn : layout.buttons) {
+        DrawButton(btn);
     }
 
-    // Loop toggle pill button
-    {
-        const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(layout.loopBtnRect, 4.0f, 4.0f);
-        D2D1_COLOR_F bg = isLooping
-            ? theme_.buttonActive
-            : (hoveredTarget_ == HitTarget::LoopButton ? theme_.buttonHover : theme_.buttonBg);
-        brush_->SetColor(bg);
-        renderTarget_->FillRoundedRectangle(rr, brush_.Get());
-
-        brush_->SetColor(isLooping ? D2D1::ColorF(D2D1::ColorF::White) : theme_.textPrimary);
-        constexpr wchar_t kLoopLabel[] = L"LOOP";
-        uiTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-        renderTarget_->DrawTextW(
-            kLoopLabel,
-            static_cast<UINT32>(std::wcslen(kLoopLabel)),
-            uiTextFormat_.Get(),
-            layout.loopBtnRect,
-            brush_.Get());
-    }
-
-    // Timecode and audio specs when ready
     if (loadState_ == LoadState::Ready && audioBuffer_) {
-        const double curSec = static_cast<double>(player_.GetPlayheadFrame()) /
-                              static_cast<double>(audioBuffer_->sampleRate);
-        const std::wstring timeStr = FormatTimecode(curSec) + L" / " + FormatTimecode(audioBuffer_->durationSeconds);
+        const double sr = static_cast<double>(audioBuffer_->sampleRate);
+        std::wstring timeStr;
+        if (HasSelection()) {
+            const double selLen = static_cast<double>(selEndFrame_ - selStartFrame_) / sr;
+            timeStr = std::format(
+                L"SEL {} - {} ({:.2f}s)",
+                FormatTimecode(static_cast<double>(selStartFrame_) / sr),
+                FormatTimecode(static_cast<double>(selEndFrame_) / sr),
+                selLen);
+        } else {
+            const double curSec = static_cast<double>(player_.GetPlayheadFrame()) / sr;
+            timeStr = FormatTimecode(curSec) + L" / " + FormatTimecode(audioBuffer_->durationSeconds);
+        }
 
-        brush_->SetColor(theme_.textPrimary);
+        brush_->SetColor(HasSelection() ? theme_.accent : theme_.textPrimary);
         monoTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
         renderTarget_->DrawTextW(
             timeStr.c_str(),
@@ -924,8 +1412,8 @@ void WaveformWindow::DrawToolbar(const LayoutMetrics& layout) {
             layout.timeTextRect,
             brush_.Get());
 
-        if (layout.specTextRect.right - layout.specTextRect.left > 80.0f) {
-            const double kHz = static_cast<double>(audioBuffer_->sampleRate) / 1000.0;
+        if (layout.specTextRect.right - layout.specTextRect.left > 90.0f) {
+            const double kHz = sr / 1000.0;
             const std::wstring chLabel = (audioBuffer_->channels == 1)
                 ? L"Mono"
                 : (audioBuffer_->channels == 2 ? L"Stereo" : std::format(L"{}ch", audioBuffer_->channels));
@@ -945,6 +1433,16 @@ void WaveformWindow::DrawToolbar(const LayoutMetrics& layout) {
                 layout.specTextRect,
                 brush_.Get());
         }
+    }
+
+    if (!toastMessage_.empty() && (layout.toastTextRect.right - layout.toastTextRect.left > 60.0f)) {
+        brush_->SetColor(toastIsError_ ? theme_.clipWarning : theme_.successText);
+        renderTarget_->DrawTextW(
+            toastMessage_.c_str(),
+            static_cast<UINT32>(toastMessage_.size()),
+            badgeTextFormat_.Get(),
+            layout.toastTextRect,
+            brush_.Get());
     }
 }
 
@@ -977,7 +1475,6 @@ void WaveformWindow::DrawRuler(const LayoutMetrics& layout) {
             continue;
         }
 
-        // Ruler tick + subtle vertical grid line through canvas
         brush_->SetColor(theme_.gridLine);
         renderTarget_->DrawLine(
             D2D1::Point2F(x, layout.canvasRect.top),
@@ -1025,7 +1522,6 @@ void WaveformWindow::DrawWaveform(const LayoutMetrics& layout) {
         const float midY = 0.5f * (laneTop + laneBottom);
         const float halfAmp = 0.45f * laneHeight;
 
-        // Channel separator for stereo
         if (ch > 0) {
             brush_->SetColor(theme_.border);
             renderTarget_->DrawLine(
@@ -1035,7 +1531,6 @@ void WaveformWindow::DrawWaveform(const LayoutMetrics& layout) {
                 1.0f);
         }
 
-        // Zero-amplitude center axis
         brush_->SetColor(theme_.centerLine);
         renderTarget_->DrawLine(
             D2D1::Point2F(canvas.left, midY),
@@ -1043,7 +1538,6 @@ void WaveformWindow::DrawWaveform(const LayoutMetrics& layout) {
             brush_.Get(),
             1.0f);
 
-        // Draw peak envelope and brighter RMS core per DIP column
         for (int col = 0; col < columnCount; ++col) {
             const uint64_t f0 = static_cast<uint64_t>(std::max(0.0, viewStartFrame_ + col * framesPerCol));
             const uint64_t f1 = std::max<uint64_t>(
@@ -1062,7 +1556,6 @@ void WaveformWindow::DrawWaveform(const LayoutMetrics& layout) {
 
             const float x = canvas.left + static_cast<float>(col) + 0.5f;
 
-            // Peak bar (minVal..maxVal)
             const float yTop = midY - std::clamp(bin.maxVal, -1.0f, 1.0f) * halfAmp;
             const float yBot = midY - std::clamp(bin.minVal, -1.0f, 1.0f) * halfAmp;
             const float clampedTop = std::min(yTop, midY - 0.5f);
@@ -1075,7 +1568,6 @@ void WaveformWindow::DrawWaveform(const LayoutMetrics& layout) {
                 brush_.Get(),
                 1.0f);
 
-            // Inner RMS bar
             const float rmsH = std::clamp(bin.rms, 0.0f, 1.0f) * halfAmp;
             if (rmsH > 0.75f) {
                 brush_->SetColor(theme_.waveRms);
@@ -1087,7 +1579,6 @@ void WaveformWindow::DrawWaveform(const LayoutMetrics& layout) {
             }
         }
 
-        // Subtle L / R badge for stereo tracks
         if (displayChannels == 2) {
             const wchar_t* chTag = (ch == 0) ? L"L" : L"R";
             brush_->SetColor(theme_.textSecondary);
@@ -1101,7 +1592,37 @@ void WaveformWindow::DrawWaveform(const LayoutMetrics& layout) {
         }
     }
 
-    // Playhead cursor line + top caret
+    // Highlighted selection overlay + vertical drag handles
+    if (HasSelection()) {
+        const float x0 = FrameToDipX(selStartFrame_, canvas);
+        const float x1 = FrameToDipX(selEndFrame_, canvas);
+        const float leftX = std::max(canvas.left, std::min(x0, x1));
+        const float rightX = std::min(canvas.right, std::max(x0, x1));
+
+        if (rightX > leftX) {
+            const D2D1_RECT_F selRect = D2D1::RectF(leftX, canvas.top, rightX, canvas.bottom);
+            brush_->SetColor(theme_.selectionFill);
+            renderTarget_->FillRectangle(selRect, brush_.Get());
+
+            brush_->SetColor(theme_.selectionBorder);
+            if (x0 >= canvas.left && x0 <= canvas.right) {
+                renderTarget_->DrawLine(
+                    D2D1::Point2F(x0, canvas.top),
+                    D2D1::Point2F(x0, canvas.bottom),
+                    brush_.Get(),
+                    1.75f);
+            }
+            if (x1 >= canvas.left && x1 <= canvas.right) {
+                renderTarget_->DrawLine(
+                    D2D1::Point2F(x1, canvas.top),
+                    D2D1::Point2F(x1, canvas.bottom),
+                    brush_.Get(),
+                    1.75f);
+            }
+        }
+    }
+
+    // Playhead cursor line
     const uint64_t playFrame = player_.GetPlayheadFrame();
     const float playX = FrameToDipX(playFrame, canvas);
     if (playX >= canvas.left - 1.0f && playX <= canvas.right + 1.0f) {

@@ -26,12 +26,12 @@ constexpr GUID kPluginGuid = {
     {0x9b, 0x18, 0xc4, 0xf2, 0xa7, 0xd5, 0xe8, 0x31}
 };
 
-constexpr DWORD kPluginVersionHigh = 0x00000001; // 0.1
+constexpr DWORD kPluginVersionHigh = 0x00000002; // 0.2
 constexpr DWORD kPluginVersionLow  = 0x00000000; // .0.0
 
 constexpr std::wstring_view kHandledExtensions = L".wav;.wave;.flac;.aiff;.aif;.aifc;.mp3";
 constexpr std::wstring_view kPluginName        = L"Ableton Waveform Viewer";
-constexpr std::wstring_view kPluginDescription = L"Direct2D interactive audio waveform & lock-free WASAPI audition viewer for Ableton Live 12 workflows.";
+constexpr std::wstring_view kPluginDescription = L"Direct2D interactive audio waveform, quick DSP, drag-to-Ableton & lock-free WASAPI audition viewer.";
 constexpr std::wstring_view kPluginCopyright   = L"DOpus Ableton Suite";
 constexpr std::wstring_view kPluginUrl         = L"";
 
@@ -58,6 +58,9 @@ bool HandleDOpusViewerMessage(
     WPARAM wParam,
     LPARAM lParam,
     LRESULT& outResult) {
+#ifndef DVPLUGINMSG_SETDARKMODE
+    (void)wParam;
+#endif
     switch (msg) {
         case DVPLUGINMSG_LOAD: {
             const auto* filePath = reinterpret_cast<LPCWSTR>(lParam);

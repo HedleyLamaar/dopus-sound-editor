@@ -12,6 +12,7 @@ struct ViewerTheme {
 
     D2D1_COLOR_F background{};
     D2D1_COLOR_F toolbarBg{};
+    D2D1_COLOR_F dspBarBg{};
     D2D1_COLOR_F canvasBg{};
     D2D1_COLOR_F rulerBg{};
     D2D1_COLOR_F border{};
@@ -19,14 +20,21 @@ struct ViewerTheme {
     D2D1_COLOR_F centerLine{};
     D2D1_COLOR_F textPrimary{};
     D2D1_COLOR_F textSecondary{};
+    D2D1_COLOR_F textDisabled{};
     D2D1_COLOR_F wavePeak{};
     D2D1_COLOR_F waveRms{};
+    D2D1_COLOR_F selectionFill{};
+    D2D1_COLOR_F selectionBorder{};
     D2D1_COLOR_F playhead{};
     D2D1_COLOR_F accent{};
+    D2D1_COLOR_F dragPillBg{};
+    D2D1_COLOR_F dragPillHover{};
     D2D1_COLOR_F buttonBg{};
     D2D1_COLOR_F buttonHover{};
     D2D1_COLOR_F buttonActive{};
+    D2D1_COLOR_F buttonDisabled{};
     D2D1_COLOR_F clipWarning{};
+    D2D1_COLOR_F successText{};
 };
 
 inline D2D1_COLOR_F RgbHex(uint32_t rgb, float alpha = 1.0f) noexcept {
@@ -41,6 +49,7 @@ inline ViewerTheme MakeDarkTheme() noexcept {
         .isDark = true,
         .background = RgbHex(0x1E1E1E),
         .toolbarBg = RgbHex(0x252526),
+        .dspBarBg = RgbHex(0x212124),
         .canvasBg = RgbHex(0x18181A),
         .rulerBg = RgbHex(0x202022),
         .border = RgbHex(0x3A3A3D),
@@ -48,14 +57,21 @@ inline ViewerTheme MakeDarkTheme() noexcept {
         .centerLine = RgbHex(0x3D3D42),
         .textPrimary = RgbHex(0xE8E8EC),
         .textSecondary = RgbHex(0x9A9AA3),
+        .textDisabled = RgbHex(0x5E5E66),
         .wavePeak = RgbHex(0x4EA1D3, 0.85f),
         .waveRms = RgbHex(0x88CCF1, 0.95f),
-        .playhead = RgbHex(0xFF764D),       // Ableton-inspired playhead orange
+        .selectionFill = RgbHex(0xFF764D, 0.22f),
+        .selectionBorder = RgbHex(0xFF764D, 0.95f),
+        .playhead = RgbHex(0xFF764D),
         .accent = RgbHex(0xFF764D),
+        .dragPillBg = RgbHex(0x2B5B7E),
+        .dragPillHover = RgbHex(0x36739E),
         .buttonBg = RgbHex(0x323236),
-        .buttonHover = RgbHex(0x404046),
+        .buttonHover = RgbHex(0x424249),
         .buttonActive = RgbHex(0xFF764D),
-        .clipWarning = RgbHex(0xF14C4C)
+        .buttonDisabled = RgbHex(0x27272B),
+        .clipWarning = RgbHex(0xF14C4C),
+        .successText = RgbHex(0x6BD968)
     };
 }
 
@@ -64,6 +80,7 @@ inline ViewerTheme MakeLightTheme() noexcept {
         .isDark = false,
         .background = RgbHex(0xF3F3F5),
         .toolbarBg = RgbHex(0xEAEAEF),
+        .dspBarBg = RgbHex(0xEFEFF4),
         .canvasBg = RgbHex(0xFFFFFF),
         .rulerBg = RgbHex(0xF5F5F7),
         .border = RgbHex(0xCFCFD6),
@@ -71,14 +88,21 @@ inline ViewerTheme MakeLightTheme() noexcept {
         .centerLine = RgbHex(0xD0D0D8),
         .textPrimary = RgbHex(0x1B1B1F),
         .textSecondary = RgbHex(0x5A5A64),
+        .textDisabled = RgbHex(0xA4A4AE),
         .wavePeak = RgbHex(0x2B7BB9, 0.78f),
         .waveRms = RgbHex(0x165383, 0.92f),
+        .selectionFill = RgbHex(0xE04F26, 0.18f),
+        .selectionBorder = RgbHex(0xE04F26, 0.92f),
         .playhead = RgbHex(0xE04F26),
         .accent = RgbHex(0xE04F26),
+        .dragPillBg = RgbHex(0x2B7BB9),
+        .dragPillHover = RgbHex(0x216396),
         .buttonBg = RgbHex(0xDFDFE6),
         .buttonHover = RgbHex(0xCFCFD9),
         .buttonActive = RgbHex(0xE04F26),
-        .clipWarning = RgbHex(0xD1242F)
+        .buttonDisabled = RgbHex(0xE8E8EE),
+        .clipWarning = RgbHex(0xD1242F),
+        .successText = RgbHex(0x1F7A2E)
     };
 }
 
@@ -97,7 +121,6 @@ inline bool IsSystemDarkModeEnabled() noexcept {
     if (status == ERROR_SUCCESS) {
         return value == 0;
     }
-    // Fallback: inspect standard window background luminance.
     const COLORREF bg = ::GetSysColor(COLOR_WINDOW);
     const int luma = (GetRValue(bg) * 299 + GetGValue(bg) * 587 + GetBValue(bg) * 114) / 1000;
     return luma < 128;
