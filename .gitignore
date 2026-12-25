@@ -1,0 +1,18 @@
+# Build directories
+out/
+build/
+.vs/
+*.user
+*.suo
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.dll
+*.exe
+
+# vcpkg artifacts
+vcpkg_installed/
+
+# Official GPSoftware SDK headers (downloaded locally by user)
+third_party/dopus_sdk/*.h

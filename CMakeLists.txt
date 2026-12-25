@@ -1,0 +1,150 @@
+cmake_minimum_required(VERSION 3.25)
+
+project(dopus_ableton_suite
+    VERSION 0.1.0
+    DESCRIPTION "Directory Opus 13 Viewer Plugin and Ableton Live 12 Production Suite"
+    LANGUAGES CXX
+)
+
+if(NOT WIN32)
+    message(FATAL_ERROR "dopus-ableton-suite targets Windows 11 x64 (MSVC / Win32 / Direct2D / WASAPI).")
+endif()
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+# Official Directory Opus Plugin SDK location (user drops viewer plugins.h here).
+set(DOPUS_SDK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/dopus_sdk" CACHE PATH
+    "Directory containing GPSoftware's official Directory Opus Plugin SDK headers ('viewer plugins.h').")
+
+# Dependencies via vcpkg manifest mode
+find_package(SndFile CONFIG REQUIRED)
+
+# Common Windows 11 x64 + strict Unicode compile flags
+add_library(ableton_project_options INTERFACE)
+target_compile_features(ableton_project_options INTERFACE cxx_std_20)
+target_compile_definitions(ableton_project_options INTERFACE
+    UNICODE
+    _UNICODE
+    WIN32_LEAN_AND_MEAN
+    NOMINMAX
+    STRICT
+    _WIN32_WINNT=0x0A00
+    NTDDI_VERSION=0x0A00000C
+)
+if(MSVC)
+    target_compile_options(ableton_project_options INTERFACE
+        /W4
+        /permissive-
+        /Zc:__cplusplus
+        /utf-8
+        /EHsc
+        /MP
+    )
+endif()
+
+# ---------------------------------------------------------------------------
+# Target 1: ableton_core (STATIC)
+# Lock-free audio I/O, libsndfile[mpeg] virtual decoding, mipmapped waveforms
+# ---------------------------------------------------------------------------
+add_library(ableton_core STATIC
+    core/include/ableton_core/win32_raii.h
+    core/include/ableton_core/audio_buffer.h
+    core/src/audio_loader.cpp
+)
+target_include_directories(ableton_core
+    PUBLIC
+        "${CMAKE_CURRENT_SOURCE_DIR}/core/include"
+)
+target_link_libraries(ableton_core
+    PUBLIC
+        ableton_project_options
+        SndFile::sndfile
+        shlwapi.lib
+)
+
+# ---------------------------------------------------------------------------
+# Target 2: viewer_ui (STATIC)
+# Shared Direct2D/DirectWrite waveform child HWND + Shared-Mode WASAPI engine.
+# Used by both the DOpus Viewer Plugin DLL and the standalone sandbox host.
+# ---------------------------------------------------------------------------
+add_library(viewer_ui STATIC
+    viewer_plugin/include/viewer/theme.h
+    viewer_plugin/include/viewer/wasapi_player.h
+    viewer_plugin/include/viewer/waveform_window.h
+    viewer_plugin/src/wasapi_player.cpp
+    viewer_plugin/src/waveform_window.cpp
+)
+target_include_directories(viewer_ui
+    PUBLIC
+        "${CMAKE_CURRENT_SOURCE_DIR}/viewer_plugin/include"
+)
+target_link_libraries(viewer_ui
+    PUBLIC
+        ableton_core
+        d2d1.lib
+        dwrite.lib
+        ole32.lib
+        mmdevapi.lib
+        avrt.lib
+        uxtheme.lib
+        shell32.lib
+        user32.lib
+        gdi32.lib
+        advapi32.lib
+        uuid.lib
+)
+
+# ---------------------------------------------------------------------------
+# Target 3: waveform_sandbox (WIN32 EXECUTABLE)
+# Standalone Win32 host to iterate on Direct2D + WASAPI without restarting DOpus
+# or requiring the DOpus SDK headers first.
+# ---------------------------------------------------------------------------
+add_executable(waveform_sandbox WIN32
+    sandbox/main.cpp
+)
+target_link_libraries(waveform_sandbox
+    PRIVATE
+        viewer_ui
+        comdlg32.lib
+)
+
+# ---------------------------------------------------------------------------
+# Target 4: dopus_ableton_viewer (SHARED DLL)
+# Built automatically when GPSoftware's official 'viewer plugins.h' is present.
+# ---------------------------------------------------------------------------
+set(_dopus_viewer_header "")
+if(EXISTS "${DOPUS_SDK_DIR}/viewer plugins.h")
+    set(_dopus_viewer_header "${DOPUS_SDK_DIR}/viewer plugins.h")
+elseif(EXISTS "${DOPUS_SDK_DIR}/viewer_plugins.h")
+    set(_dopus_viewer_header "${DOPUS_SDK_DIR}/viewer_plugins.h")
+endif()
+
+if(_dopus_viewer_header)
+    message(STATUS "Found Directory Opus Plugin SDK header: ${_dopus_viewer_header}")
+
+    add_library(dopus_ableton_viewer SHARED
+        viewer_plugin/src/dvp_exports.cpp
+        viewer_plugin/dopus_ableton_viewer.def
+    )
+    target_include_directories(dopus_ableton_viewer
+        PRIVATE
+            "${DOPUS_SDK_DIR}"
+    )
+    target_link_libraries(dopus_ableton_viewer
+        PRIVATE
+            viewer_ui
+    )
+    set_target_properties(dopus_ableton_viewer PROPERTIES
+        PREFIX ""
+        OUTPUT_NAME "dopus_ableton_viewer"
+    )
+else()
+    message(WARNING
+        "Directory Opus Plugin SDK header ('viewer plugins.h') not found in '${DOPUS_SDK_DIR}'.\n"
+        "Skipping 'dopus_ableton_viewer.dll'; building 'ableton_core' and 'waveform_sandbox.exe' only.\n"
+        "Download the official SDK from https://www.gpsoft.com.au/DScripts/download.asp and copy\n"
+        "'viewer plugins.h' (and 'plugin support.h') into '${DOPUS_SDK_DIR}', then re-run CMake."
+    )
+endif()

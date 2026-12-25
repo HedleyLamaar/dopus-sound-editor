@@ -1,0 +1,18 @@
+{
+  "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
+  "name": "dopus-ableton-suite",
+  "version-semver": "0.1.0",
+  "description": "Directory Opus 13 Viewer Plugin and Ableton Live 12 sample/project workflow suite.",
+  "dependencies": [
+    {
+      "name": "libsndfile",
+      "default-features": false,
+      "features": [
+        "external-libs",
+        "mpeg"
+      ]
+    },
+    "zlib",
+    "sqlite3"
+  ]
+}
