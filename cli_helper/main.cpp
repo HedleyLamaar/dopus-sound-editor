@@ -1,6 +1,7 @@
 #include "ableton_core/als_parser.h"
 #include "ableton_core/audio_analysis.h"
 #include "ableton_core/audio_buffer.h"
+#include "ableton_core/audio_metadata.h"
 #include "ableton_core/cache_db.h"
 #include "ableton_core/silence_slicer.h"
 
@@ -230,7 +231,7 @@ int CmdQueryDir(std::wstring_view dirPath) {
     return 0;
 }
 
-int CmdAnalyzeDir(std::wstring_view dirPath) {
+int CmdAnalyzeDir(std::wstring_view dirPath, bool writeTags) {
     ableton_core::MetadataCacheDb db;
     if (!db.Open()) {
         PrintUtf8Line("{\"ok\":false,\"error\":\"Failed to open SQLite cache database.\"}");
@@ -241,16 +242,43 @@ int CmdAnalyzeDir(std::wstring_view dirPath) {
     uint32_t analyzed = 0;
     uint32_t skipped = 0;
     uint32_t failed = 0;
+    uint32_t tagged = 0;
 
     for (const auto& e : entries) {
         if (e.isAudio) {
-            if (db.LookupAudio(e.fullPath, e.mtimeTicks, e.sizeBytes)) {
+            auto existing = db.LookupAudio(e.fullPath, e.mtimeTicks, e.sizeBytes);
+            if (existing) {
+                if (writeTags) {
+                    const ableton_core::BpmKeyMetadata tags{existing->bpm, existing->musicalKey, existing->camelotKey};
+                    const auto wRes = ableton_core::WriteBpmKeyMetadataNoLock(e.fullPath, tags);
+                    if (wRes.status == ableton_core::MetadataWriteStatus::Written) {
+                        uint64_t newMt = 0, newSz = 0;
+                        if (ableton_core::QueryFileFingerprint(e.fullPath, newMt, newSz)) {
+                            existing->mtimeTicks = newMt;
+                            existing->sizeBytes = newSz;
+                            db.UpsertAudio(*existing);
+                        }
+                        ++tagged;
+                    }
+                }
                 ++skipped;
                 continue;
             }
             ableton_core::AudioAnalysisMetrics metrics;
             std::wstring err;
             if (ableton_core::AnalyzeAudioFileNoLock(e.fullPath, metrics, err)) {
+                if (writeTags) {
+                    const ableton_core::BpmKeyMetadata tags{metrics.bpm, metrics.musicalKey, metrics.camelotKey};
+                    const auto wRes = ableton_core::WriteBpmKeyMetadataNoLock(e.fullPath, tags);
+                    if (wRes.status == ableton_core::MetadataWriteStatus::Written) {
+                        uint64_t newMt = 0, newSz = 0;
+                        if (ableton_core::QueryFileFingerprint(e.fullPath, newMt, newSz)) {
+                            metrics.mtimeTicks = newMt;
+                            metrics.sizeBytes = newSz;
+                        }
+                        ++tagged;
+                    }
+                }
                 db.UpsertAudio(metrics);
                 ++analyzed;
             } else {
@@ -272,12 +300,12 @@ int CmdAnalyzeDir(std::wstring_view dirPath) {
     }
 
     PrintUtf8Line(std::format(
-        "{{\"ok\":true,\"analyzed\":{},\"skipped\":{},\"failed\":{}}}",
-        analyzed, skipped, failed));
+        "{{\"ok\":true,\"analyzed\":{},\"skipped\":{},\"failed\":{},\"tagged\":{}}}",
+        analyzed, skipped, failed, tagged));
     return 0;
 }
 
-int CmdAnalyzeFile(std::wstring_view filePath) {
+int CmdAnalyzeFile(std::wstring_view filePath, bool writeTags) {
     ableton_core::MetadataCacheDb db;
     db.Open();
 
@@ -287,8 +315,23 @@ int CmdAnalyzeFile(std::wstring_view filePath) {
         PrintUtf8Line(std::format("{{\"ok\":false,\"error\":{}}}", JsonEscape(err)));
         return 1;
     }
+
+    bool tagWritten = false;
+    if (writeTags) {
+        const ableton_core::BpmKeyMetadata tags{metrics.bpm, metrics.musicalKey, metrics.camelotKey};
+        const auto wRes = ableton_core::WriteBpmKeyMetadataNoLock(filePath, tags);
+        if (wRes.status == ableton_core::MetadataWriteStatus::Written) {
+            uint64_t newMt = 0, newSz = 0;
+            if (ableton_core::QueryFileFingerprint(filePath, newMt, newSz)) {
+                metrics.mtimeTicks = newMt;
+                metrics.sizeBytes = newSz;
+            }
+            tagWritten = true;
+        }
+    }
+
     db.UpsertAudio(metrics);
-    PrintUtf8Line(FormatAudioMetricsJson(metrics, false));
+    PrintUtf8Line(FormatAudioMetricsJson(metrics, tagWritten));
     return 0;
 }
 
@@ -384,12 +427,66 @@ int CmdSlice(int argc, wchar_t* argv[]) {
     return 0;
 }
 
+int CmdWriteTags(std::wstring_view filePath) {
+    ableton_core::MetadataCacheDb db;
+    db.Open();
+
+    uint64_t mtime = 0, size = 0;
+    ableton_core::AudioAnalysisMetrics metrics;
+    bool haveMetrics = false;
+    if (ableton_core::QueryFileFingerprint(filePath, mtime, size)) {
+        if (auto cached = db.LookupAudio(filePath, mtime, size)) {
+            metrics = *cached;
+            haveMetrics = true;
+        }
+    }
+
+    if (!haveMetrics) {
+        std::wstring err;
+        if (!ableton_core::AnalyzeAudioFileNoLock(filePath, metrics, err)) {
+            PrintUtf8Line(std::format("{{\"ok\":false,\"error\":{}}}", JsonEscape(err)));
+            return 1;
+        }
+    }
+
+    const ableton_core::BpmKeyMetadata tags{metrics.bpm, metrics.musicalKey, metrics.camelotKey};
+    const auto wRes = ableton_core::WriteBpmKeyMetadataNoLock(filePath, tags);
+    if (!wRes.Ok()) {
+        PrintUtf8Line(std::format("{{\"ok\":false,\"error\":{}}}", JsonEscape(wRes.message)));
+        return 1;
+    }
+
+    if (wRes.status == ableton_core::MetadataWriteStatus::Written) {
+        uint64_t newMt = 0, newSz = 0;
+        if (ableton_core::QueryFileFingerprint(filePath, newMt, newSz)) {
+            metrics.mtimeTicks = newMt;
+            metrics.sizeBytes = newSz;
+        }
+    }
+    db.UpsertAudio(metrics);
+
+    const char* statusStr = (wRes.status == ableton_core::MetadataWriteStatus::Written)
+        ? "written"
+        : (wRes.status == ableton_core::MetadataWriteStatus::AlreadyUpToDate ? "up_to_date" : "skipped");
+    PrintUtf8Line(std::format(
+        "{{\"ok\":true,\"status\":\"{}\",\"bpm\":{:.1f},\"key\":{},\"message\":{}}}",
+        statusStr, metrics.bpm, JsonEscape(metrics.musicalKey), JsonEscape(wRes.message)));
+    return 0;
+}
+
 } // namespace
 
 int wmain(int argc, wchar_t* argv[]) {
     if (argc < 2) {
-        PrintUtf8Line("{\"ok\":false,\"error\":\"Commands: query-dir, analyze-dir, analyze-file, inspect-als, slice\"}");
+        PrintUtf8Line("{\"ok\":false,\"error\":\"Commands: query-dir, analyze-dir, analyze-file, write-tags, inspect-als, slice\"}");
         return 1;
+    }
+
+    bool writeTags = false;
+    for (int i = 3; i < argc; ++i) {
+        if (std::wstring_view(argv[i]) == L"--write-tags") {
+            writeTags = true;
+        }
     }
 
     const std::wstring_view cmd = argv[1];
@@ -397,10 +494,13 @@ int wmain(int argc, wchar_t* argv[]) {
         return CmdQueryDir(argv[2]);
     }
     if (cmd == L"analyze-dir" && argc >= 3) {
-        return CmdAnalyzeDir(argv[2]);
+        return CmdAnalyzeDir(argv[2], writeTags);
     }
     if (cmd == L"analyze-file" && argc >= 3) {
-        return CmdAnalyzeFile(argv[2]);
+        return CmdAnalyzeFile(argv[2], writeTags);
+    }
+    if (cmd == L"write-tags" && argc >= 3) {
+        return CmdWriteTags(argv[2]);
     }
     if (cmd == L"inspect-als" && argc >= 3) {
         return CmdInspectAls(argv[2]);

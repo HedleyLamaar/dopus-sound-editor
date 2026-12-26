@@ -17,10 +17,14 @@ struct ViewerSettings {
     bool snapZeroCrossing = true;
     bool microFadesOnDrag = true;
     bool loudnessMatchEnabled = false;
-    float normalizeTargetDbfs = -0.1f;      // -0.1f, -1.0f, or -3.0f
+    bool autoSaveBpmKeyMetadata = false;
+    bool infoBoxOpen = true;                // Bottom-left info box defaults open when active
+    float normalizeTargetDbfs = -0.1f;      // -0.1f, -1.0f, -3.0f, or -6.0f
     float stripSilenceThresholdDbfs = -48.0f; // -60, -48, -36, -24
     float stripSilencePadMs = 5.0f;         // 0, 5, 10, 20
     float defaultFadeMs = 3.0f;             // 1, 3, 5, 10
+    float infoFontSizeDip = 11.0f;          // 8.0f .. 22.0f
+    float uiScale = 1.0f;                   // 0.75f .. 2.0f (overall UI zoom)
     int themeMode = 0;                      // 0 = Auto, 1 = Dark, 2 = Light
     int specDisplayMode = 0;                // 0 = Waveform, 1 = Overlay, 2 = Spectrogram
 
@@ -62,6 +66,8 @@ struct ViewerSettings {
         snapZeroCrossing = ::GetPrivateProfileIntW(L"Viewer", L"SnapZeroCrossing", 1, path.c_str()) != 0;
         microFadesOnDrag = ::GetPrivateProfileIntW(L"Viewer", L"MicroFadesOnDrag", 1, path.c_str()) != 0;
         loudnessMatchEnabled = ::GetPrivateProfileIntW(L"Viewer", L"LoudnessMatchEnabled", 0, path.c_str()) != 0;
+        autoSaveBpmKeyMetadata = ::GetPrivateProfileIntW(L"Viewer", L"AutoSaveBpmKeyMetadata", 0, path.c_str()) != 0;
+        infoBoxOpen = ::GetPrivateProfileIntW(L"Viewer", L"InfoBoxOpen", 1, path.c_str()) != 0;
 
         const int normTenths = static_cast<int>(
             ::GetPrivateProfileIntW(L"Viewer", L"NormalizeTargetTenthsDb", static_cast<UINT>(-1), path.c_str()));
@@ -78,6 +84,14 @@ struct ViewerSettings {
         const int fadeTenths = static_cast<int>(
             ::GetPrivateProfileIntW(L"Viewer", L"DefaultFadeTenthsMs", 30, path.c_str()));
         defaultFadeMs = std::clamp(static_cast<float>(fadeTenths) / 10.0f, 0.5f, 25.0f);
+
+        const int infoFontTenths = static_cast<int>(
+            ::GetPrivateProfileIntW(L"Viewer", L"InfoFontSizeTenthsDip", 110, path.c_str()));
+        infoFontSizeDip = std::clamp(static_cast<float>(infoFontTenths) / 10.0f, 8.0f, 22.0f);
+
+        const int uiScalePct = static_cast<int>(
+            ::GetPrivateProfileIntW(L"Viewer", L"UiScalePercent", 100, path.c_str()));
+        uiScale = std::clamp(static_cast<float>(uiScalePct) / 100.0f, 0.75f, 2.0f);
 
         themeMode = std::clamp(
             static_cast<int>(::GetPrivateProfileIntW(L"Viewer", L"ThemeMode", 0, path.c_str())), 0, 2);
@@ -107,10 +121,14 @@ struct ViewerSettings {
         writeInt(L"SnapZeroCrossing", snapZeroCrossing ? 1 : 0);
         writeInt(L"MicroFadesOnDrag", microFadesOnDrag ? 1 : 0);
         writeInt(L"LoudnessMatchEnabled", loudnessMatchEnabled ? 1 : 0);
+        writeInt(L"AutoSaveBpmKeyMetadata", autoSaveBpmKeyMetadata ? 1 : 0);
+        writeInt(L"InfoBoxOpen", infoBoxOpen ? 1 : 0);
         writeInt(L"NormalizeTargetTenthsDb", static_cast<int>(normalizeTargetDbfs * 10.0f));
         writeInt(L"StripSilenceThresholdDb", static_cast<int>(stripSilenceThresholdDbfs));
         writeInt(L"StripSilencePadMs", static_cast<int>(stripSilencePadMs));
         writeInt(L"DefaultFadeTenthsMs", static_cast<int>(defaultFadeMs * 10.0f));
+        writeInt(L"InfoFontSizeTenthsDip", static_cast<int>(infoFontSizeDip * 10.0f + 0.5f));
+        writeInt(L"UiScalePercent", static_cast<int>(uiScale * 100.0f + 0.5f));
         writeInt(L"ThemeMode", themeMode);
         writeInt(L"SpecDisplayMode", specDisplayMode);
         writeUint(L"WavePrimaryRgb", wavePrimaryRgb);

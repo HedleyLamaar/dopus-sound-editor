@@ -10,9 +10,9 @@
 
 function OnInit(initData) {
     initData.name = "Ableton Live 12 Suite";
-    initData.version = "0.6";
+    initData.version = "0.7";
     initData.copyright = "DOpus Ableton Suite";
-    initData.desc = "SQLite-cached BPM, Key/Camelot, LUFS, Peak, Format, .asd status, .als info columns, .asd sidecar sync, batch silence slicing, and Key/BPM smart-rename.";
+    initData.desc = "SQLite-cached BPM, Key/Camelot, LUFS, Peak, Format, .asd status, .als info columns, .asd sidecar sync, batch silence slicing, auto-tag BPM/Key metadata, and Key/BPM smart-rename.";
     initData.default_enable = true;
     initData.min_version = "13.0";
 
@@ -22,6 +22,9 @@ function OnInit(initData) {
 
     initData.config.AutoAnalyzeOnBrowse = true;
     initData.config_desc("AutoAnalyzeOnBrowse") = "Automatically run ableton_cli.exe analyze-dir in the background for uncached folders.";
+
+    initData.config.AutoSaveBpmKeyMetadata = false;
+    initData.config_desc("AutoSaveBpmKeyMetadata") = "Losslessly save detected BPM & Key tags into WAV/AIFF/MP3/FLAC metadata during background analysis.";
 
     initData.config.DefaultSliceThresholdDb = "-48";
     initData.config_desc("DefaultSliceThresholdDb") = "Default silence threshold (dBFS) for AbletonSlice.";
@@ -157,6 +160,12 @@ function OnAddCommands(addCmdData) {
     cmd.desc = "Append detected [BPM Key] tags from SQLite cache/analysis to selected audio files and sync .asd sidecars.";
     cmd.label = "Ableton: Smart-Rename with BPM & Key";
     cmd.template = "CAMELOT/S,DRYRUN/S";
+
+    cmd = addCmdData.AddCommand();
+    cmd.name = "AbletonWriteTags";
+    cmd.method = "OnCmdWriteTags";
+    cmd.desc = "Losslessly write detected BPM & Key tags into metadata for selected audio files.";
+    cmd.label = "Ableton: Write BPM/Key Metadata";
 }
 
 // ---------------------------------------------------------------------------
@@ -366,7 +375,8 @@ function LaunchBackgroundAnalyze(dirPath) {
     }
     g_analyzeStarted[key] = now;
 
-    var cmdLine = "cmd.exe /d /s /c \"\"" + cliPath + "\" analyze-dir \"" + dirPath + "\" >nul 2>nul\"";
+    var tagFlag = Script.config.AutoSaveBpmKeyMetadata ? " --write-tags" : "";
+    var cmdLine = "cmd.exe /d /s /c \"\"" + cliPath + "\" analyze-dir \"" + dirPath + "\"" + tagFlag + " >nul 2>nul\"";
     try {
         g_shell.Run(cmdLine, 0, false);
     } catch (e) {}
@@ -594,12 +604,14 @@ function OnCmdAnalyzeFolder(scriptCmdData) {
     var tab = scriptCmdData.func.sourcetab;
     if (!tab) return;
     var dirPath = String(tab.path);
-    var res = RunCliJsonHidden("analyze-dir \"" + dirPath + "\"");
+    var tagFlag = Script.config.AutoSaveBpmKeyMetadata ? " --write-tags" : "";
+    var res = RunCliJsonHidden("analyze-dir \"" + dirPath + "\"" + tagFlag);
     delete g_folderCache[dirPath.toLowerCase()];
 
     scriptCmdData.func.command.RunCommand("Go REFRESH=source");
     if (res && res.ok) {
-        DOpus.Output("AbletonSuite: Analyzed " + res.analyzed + " file(s), skipped " + res.skipped + " cached, failed " + res.failed + ".");
+        var extra = (res.tagged && res.tagged > 0) ? (", tagged " + res.tagged) : "";
+        DOpus.Output("AbletonSuite: Analyzed " + res.analyzed + " file(s), skipped " + res.skipped + " cached, failed " + res.failed + extra + ".");
     }
 }
 
@@ -818,4 +830,59 @@ function OnCmdRenameWithKeyBpm(scriptCmdData) {
     doneDlg.icon = "info";
     doneDlg.Show();
 }
+
+function OnCmdWriteTags(scriptCmdData) {
+    var func = scriptCmdData.func;
+    var tab = func.sourcetab;
+    if (!tab || tab.selected_files.count === 0) {
+        DOpus.Output("AbletonWriteTags: No audio files selected.");
+        return;
+    }
+
+    var cliPath = GetCliPath();
+    if (!cliPath) {
+        var warnDlg = func.Dlg();
+        warnDlg.title = "Ableton: Write BPM/Key Metadata";
+        warnDlg.message = "ableton_cli.exe was not found in Script AddIns\\bin.\nRun scripts\\deploy_plugin.ps1 to install it.";
+        warnDlg.buttons = "OK";
+        warnDlg.icon = "error";
+        warnDlg.Show();
+        return;
+    }
+
+    var written = 0;
+    var upToDate = 0;
+    var failed = 0;
+    var e = new Enumerator(tab.selected_files);
+    for (; !e.atEnd(); e.moveNext()) {
+        var f = e.item();
+        if (!IsAudioExt(String(f.ext).toLowerCase())) {
+            continue;
+        }
+        var resp = RunCliJsonHidden("write-tags \"" + String(f.realpath) + "\"");
+        if (resp && resp.ok) {
+            if (resp.status === "written") {
+                written++;
+            } else {
+                upToDate++;
+            }
+        } else {
+            failed++;
+            if (resp && resp.error) {
+                DOpus.Output("AbletonWriteTags error (" + f.name + "): " + resp.error);
+            }
+        }
+    }
+
+    delete g_folderCache[String(tab.path).toLowerCase()];
+    func.command.RunCommand("Go REFRESH=source");
+
+    var doneDlg = func.Dlg();
+    doneDlg.title = "Ableton: Write BPM/Key Metadata";
+    doneDlg.message = "Updated " + written + " file(s) (" + upToDate + " already up-to-date, " + failed + " failed).";
+    doneDlg.buttons = "OK";
+    doneDlg.icon = "info";
+    doneDlg.Show();
+}
+
 

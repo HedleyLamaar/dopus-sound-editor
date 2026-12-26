@@ -1,5 +1,7 @@
 #include "viewer/waveform_window.h"
 #include "viewer/ole_drag_drop.h"
+#include "ableton_core/audio_analysis.h"
+#include "ableton_core/audio_metadata.h"
 #include "ableton_core/cache_db.h"
 
 #include <windowsx.h>
@@ -194,6 +196,7 @@ WaveformWindow::WaveformWindow(CreateKey, bool compactPreviewMode, CustomMessage
       hostDarkHint_(IsSystemDarkModeEnabled()) {
     settings_.Load();
     snapToZeroCrossing_ = settings_.snapZeroCrossing;
+    infoPopupOpen_ = settings_.infoBoxOpen;
     customPalette_.fill(RGB(128, 128, 128));
     ApplyCurrentTheme();
 }
@@ -211,6 +214,50 @@ void WaveformWindow::ApplyCurrentTheme() noexcept {
         hostDarkHint_,
         settings_.wavePrimaryRgb,
         settings_.waveSecondaryRgb);
+}
+
+void WaveformWindow::ApplyEffectiveDpi() noexcept {
+    if (renderTarget_) {
+        const float eff = EffectiveDpi();
+        renderTarget_->SetDpi(eff, eff);
+    }
+}
+
+void WaveformWindow::AdjustUiScale(int direction, bool reset) {
+    constexpr std::array<float, 8> kScales = {0.80f, 0.90f, 1.00f, 1.15f, 1.25f, 1.50f, 1.75f, 2.00f};
+    float target = 1.0f;
+    if (!reset) {
+        size_t bestIdx = 2; // 1.00
+        float bestDist = 999.0f;
+        for (size_t i = 0; i < kScales.size(); ++i) {
+            const float d = std::fabs(settings_.uiScale - kScales[i]);
+            if (d < bestDist) {
+                bestDist = d;
+                bestIdx = i;
+            }
+        }
+        const int nextIdx = std::clamp(static_cast<int>(bestIdx) + direction, 0, static_cast<int>(kScales.size()) - 1);
+        target = kScales[static_cast<size_t>(nextIdx)];
+    }
+
+    if (std::fabs(target - settings_.uiScale) < 0.005f) {
+        return;
+    }
+    settings_.uiScale = target;
+    settings_.Save();
+    ApplyEffectiveDpi();
+    ShowToast(std::format(L"UI Zoom: {:.0f}%", settings_.uiScale * 100.0f), false);
+}
+
+void WaveformWindow::AdjustInfoFontSize(float deltaDip) {
+    const float next = std::clamp(settings_.infoFontSizeDip + deltaDip, 8.0f, 22.0f);
+    if (std::fabs(next - settings_.infoFontSizeDip) < 0.05f) {
+        return;
+    }
+    settings_.infoFontSizeDip = next;
+    settings_.Save();
+    RecreateInfoTextFormats();
+    ShowToast(std::format(L"Info text size: {:.0f} pt", settings_.infoFontSizeDip), false);
 }
 
 void WaveformWindow::InvalidateSpectrogram() noexcept {
@@ -305,7 +352,7 @@ void WaveformWindow::LoadFileAsync(std::wstring_view filePath) {
     hoveredMarkerIdx_ = -1;
     draggingMarkerIdx_ = -1;
     markerDragDirty_ = false;
-    infoPopupOpen_ = false;
+    infoPopupOpen_ = settings_.infoBoxOpen;
     toastMessage_.clear();
 
     currentPath_.assign(filePath);
@@ -326,8 +373,9 @@ void WaveformWindow::LoadFileAsync(std::wstring_view filePath) {
 
     HWND targetHwnd = hwnd_;
     std::wstring pathCopy = currentPath_;
+    const bool autoSaveTags = settings_.autoSaveBpmKeyMetadata;
 
-    loadThread_ = std::jthread([this, generation, isAls, cancelFlag = std::move(cancelFlag), pathCopy = std::move(pathCopy), targetHwnd]() {
+    loadThread_ = std::jthread([this, generation, isAls, autoSaveTags, cancelFlag = std::move(cancelFlag), pathCopy = std::move(pathCopy), targetHwnd]() {
         auto delivery = std::make_unique<PendingLoadDelivery>();
         delivery->generation = generation;
 
@@ -347,6 +395,24 @@ void WaveformWindow::LoadFileAsync(std::wstring_view filePath) {
                 delivery->loudnessStats = ableton_core::ComputeBufferLoudnessStats(*delivery->audioResult.buffer);
                 if (cancelFlag->load(std::memory_order_acquire)) {
                     return;
+                }
+                if (autoSaveTags) {
+                    ableton_core::AudioAnalysisMetrics metrics =
+                        ableton_core::AnalyzeAudioBuffer(*delivery->audioResult.buffer, 0);
+                    const ableton_core::BpmKeyMetadata tags{metrics.bpm, metrics.musicalKey, metrics.camelotKey};
+                    const auto wRes = ableton_core::WriteBpmKeyMetadataNoLock(pathCopy, tags);
+                    if (wRes.status == ableton_core::MetadataWriteStatus::Written) {
+                        uint64_t newMt = 0, newSz = 0;
+                        if (ableton_core::QueryFileFingerprint(pathCopy, newMt, newSz)) {
+                            metrics.mtimeTicks = newMt;
+                            metrics.sizeBytes = newSz;
+                            ableton_core::MetadataCacheDb db;
+                            if (db.Open()) {
+                                db.UpsertAudio(metrics);
+                            }
+                        }
+                        delivery->metadataTagMessage = wRes.message;
+                    }
                 }
             }
         }
@@ -386,7 +452,7 @@ void WaveformWindow::Clear() {
     hoveredMarkerIdx_ = -1;
     draggingMarkerIdx_ = -1;
     markerDragDirty_ = false;
-    infoPopupOpen_ = false;
+    infoPopupOpen_ = settings_.infoBoxOpen;
     currentPath_.clear();
     statusMessage_.clear();
     toastMessage_.clear();
@@ -465,6 +531,9 @@ void WaveformWindow::ApplyPendingLoadResult() {
         ResetViewRange();
         player_.SetBuffer(audioBuffer_);
         SyncAuditionGain();
+        if (!delivery->metadataTagMessage.empty()) {
+            ShowToast(delivery->metadataTagMessage, false);
+        }
     } else {
         alsInfo_.reset();
         audioBuffer_.reset();
@@ -1274,6 +1343,16 @@ void WaveformWindow::ExecuteSettingsItem(SettingsHitId item) {
             ShowToast(settings_.loudnessMatchEnabled ? L"Loudness match (-14 LUFS): ON" : L"Loudness match: OFF", false);
             break;
 
+        case SettingsHitId::ToggleAutoSaveTags:
+            settings_.autoSaveBpmKeyMetadata = !settings_.autoSaveBpmKeyMetadata;
+            settings_.Save();
+            ShowToast(
+                settings_.autoSaveBpmKeyMetadata
+                    ? L"Auto-save BPM/Key to file tags: ON"
+                    : L"Auto-save BPM/Key to file tags: OFF",
+                false);
+            break;
+
         case SettingsHitId::CycleThemeMode: {
             settings_.themeMode = (settings_.themeMode + 1) % 3;
             settings_.Save();
@@ -1282,6 +1361,26 @@ void WaveformWindow::ExecuteSettingsItem(SettingsHitId item) {
             ShowToast(std::format(L"Theme mode: {}", name), false);
             break;
         }
+
+        case SettingsHitId::InfoFontDec:
+            AdjustInfoFontSize(-1.0f);
+            break;
+
+        case SettingsHitId::InfoFontInc:
+            AdjustInfoFontSize(1.0f);
+            break;
+
+        case SettingsHitId::UiScaleDec:
+            AdjustUiScale(-1, false);
+            break;
+
+        case SettingsHitId::UiScaleInc:
+            AdjustUiScale(1, false);
+            break;
+
+        case SettingsHitId::UiScaleReset:
+            AdjustUiScale(0, true);
+            break;
 
         case SettingsHitId::CycleNormTarget: {
             constexpr float kNormOpts[] = {-0.1f, -1.0f, -3.0f, -6.0f};
@@ -1385,9 +1484,6 @@ void WaveformWindow::HideTooltip() noexcept {
 void WaveformWindow::ExecuteButtonAction(ButtonId id, bool shiftHeld, bool rightClick) {
     if (id == ButtonId::Settings) {
         settingsOpen_ = !settingsOpen_;
-        if (settingsOpen_) {
-            infoPopupOpen_ = false;
-        }
         hoveredSettingsItem_ = SettingsHitId::None;
         HideTooltip();
         if (hwnd_ != nullptr) {
@@ -1398,9 +1494,8 @@ void WaveformWindow::ExecuteButtonAction(ButtonId id, bool shiftHeld, bool right
 
     if (id == ButtonId::InfoBadge) {
         infoPopupOpen_ = !infoPopupOpen_;
-        if (infoPopupOpen_) {
-            settingsOpen_ = false;
-        }
+        settings_.infoBoxOpen = infoPopupOpen_;
+        settings_.Save();
         HideTooltip();
         if (hwnd_ != nullptr) {
             ::InvalidateRect(hwnd_, nullptr, FALSE);
@@ -1609,9 +1704,7 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case WM_DPICHANGED: {
             UpdateDpi(HIWORD(wParam));
-            if (renderTarget_) {
-                renderTarget_->SetDpi(dpi_, dpi_);
-            }
+            ApplyEffectiveDpi();
             ::InvalidateRect(hwnd_, nullptr, FALSE);
             return 0;
         }
@@ -1721,16 +1814,22 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 }
             }
 
+            if (layout.compactInfoMode && infoPopupOpen_) {
+                if (PointInRect(x, y, layout.infoFontDecRect)) {
+                    AdjustInfoFontSize(-1.0f);
+                    return 0;
+                }
+                if (PointInRect(x, y, layout.infoFontIncRect)) {
+                    AdjustInfoFontSize(1.0f);
+                    return 0;
+                }
+            }
+
             const ButtonId btn = HitTestButton(x, y, layout);
 
             if (btn == ButtonId::Settings || btn == ButtonId::InfoBadge) {
                 ExecuteButtonAction(btn, shiftHeld);
                 return 0;
-            }
-
-            if (infoPopupOpen_) {
-                infoPopupOpen_ = false;
-                ::InvalidateRect(hwnd_, nullptr, FALSE);
             }
 
             if (btn == ButtonId::DragToLive) {
@@ -2093,11 +2192,26 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         }
 
         case WM_KEYDOWN: {
+            const bool ctrlHeld = (::GetKeyState(VK_CONTROL) & 0x8000) != 0;
+            const bool shiftHeld = (::GetKeyState(VK_SHIFT) & 0x8000) != 0;
+
+            // Global UI Zoom shortcuts (scales menu bars, buttons, ruler, info box & .als X-Ray)
+            if (ctrlHeld && (wParam == VK_OEM_PLUS || wParam == VK_ADD)) {
+                AdjustUiScale(1, false);
+                return 0;
+            }
+            if (ctrlHeld && (wParam == VK_OEM_MINUS || wParam == VK_SUBTRACT)) {
+                AdjustUiScale(-1, false);
+                return 0;
+            }
+            if (ctrlHeld && (wParam == '0' || wParam == VK_NUMPAD0)) {
+                AdjustUiScale(0, true);
+                return 0;
+            }
+
             if (loadState_ != LoadState::Ready || viewMode_ != ViewMode::Audio) {
                 return 0;
             }
-            const bool ctrlHeld = (::GetKeyState(VK_CONTROL) & 0x8000) != 0;
-            const bool shiftHeld = (::GetKeyState(VK_SHIFT) & 0x8000) != 0;
 
             if (ctrlHeld && shiftHeld && wParam == 'M') {
                 PerformExportSlicesFromMarkers();
@@ -2143,8 +2257,6 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                     if (settingsOpen_) {
                         settingsOpen_ = false;
                         hoveredSettingsItem_ = SettingsHitId::None;
-                    } else if (infoPopupOpen_) {
-                        infoPopupOpen_ = false;
                     } else {
                         ClearSelection();
                     }
@@ -2285,6 +2397,41 @@ HRESULT WaveformWindow::EnsureDeviceIndependentResources() {
         leftBodyFormat_->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
     }
 
+    if (!infoTitleFormat_ || !infoBodyFormat_) {
+        const HRESULT hr = RecreateInfoTextFormats();
+        if (FAILED(hr)) return hr;
+    }
+
+    return S_OK;
+}
+
+HRESULT WaveformWindow::RecreateInfoTextFormats() {
+    if (!dwriteFactory_) {
+        return E_FAIL;
+    }
+    infoTitleFormat_.Reset();
+    infoBodyFormat_.Reset();
+
+    const float bodyDip = std::clamp(settings_.infoFontSizeDip, 8.0f, 22.0f);
+    const float titleDip = std::min(24.0f, bodyDip + 1.0f);
+
+    HRESULT hr = dwriteFactory_->CreateTextFormat(
+        L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+        DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+        titleDip, L"en-US", &infoTitleFormat_);
+    if (FAILED(hr)) return hr;
+    infoTitleFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    infoTitleFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+    infoTitleFormat_->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+
+    hr = dwriteFactory_->CreateTextFormat(
+        L"Consolas", nullptr, DWRITE_FONT_WEIGHT_REGULAR,
+        DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+        bodyDip, L"en-US", &infoBodyFormat_);
+    if (FAILED(hr)) return hr;
+    infoBodyFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    infoBodyFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+    infoBodyFormat_->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
     return S_OK;
 }
 
@@ -2302,8 +2449,8 @@ HRESULT WaveformWindow::EnsureDeviceResources() {
             static_cast<UINT32>(std::max<LONG>(1, rc.bottom - rc.top)));
 
         D2D1_RENDER_TARGET_PROPERTIES rtProps = D2D1::RenderTargetProperties();
-        rtProps.dpiX = dpi_;
-        rtProps.dpiY = dpi_;
+        rtProps.dpiX = EffectiveDpi();
+        rtProps.dpiY = EffectiveDpi();
 
         const HRESULT hr = d2dFactory_->CreateHwndRenderTarget(
             rtProps,
@@ -2528,21 +2675,32 @@ WaveformWindow::LayoutMetrics WaveformWindow::ComputeLayout() const {
     m.canvasRect = D2D1::RectF(kPad, m.rulerRect.bottom, std::max(kPad + 1.0f, w - kPad), contentBottom);
 
     if (m.compactInfoMode) {
-        constexpr float kBadgeW = 42.0f;
-        constexpr float kBadgeH = 18.0f;
-        const float badgeRight = m.canvasRect.right - 6.0f;
+        constexpr float kBadgeW = 54.0f;
+        constexpr float kBadgeH = 19.0f;
+        const float badgeLeft = m.canvasRect.left + 6.0f;
         const float badgeBottom = m.canvasRect.bottom - 6.0f;
+        const float badgeTop = std::max(m.canvasRect.top + 4.0f, badgeBottom - kBadgeH);
         m.infoBadgeRect = D2D1::RectF(
-            std::max(m.canvasRect.left + 4.0f, badgeRight - kBadgeW),
-            std::max(m.canvasRect.top + 4.0f, badgeBottom - kBadgeH),
-            badgeRight,
+            badgeLeft,
+            badgeTop,
+            std::min(m.canvasRect.right - 4.0f, badgeLeft + kBadgeW),
             badgeBottom);
+
+        constexpr float kSizeBtnW = 24.0f;
+        const float decLeft = m.infoBadgeRect.right + 4.0f;
+        if (infoPopupOpen_ && decLeft + kSizeBtnW * 2.0f + 3.0f <= m.canvasRect.right - 4.0f) {
+            m.infoFontDecRect = D2D1::RectF(decLeft, badgeTop, decLeft + kSizeBtnW, badgeBottom);
+            const float incLeft = m.infoFontDecRect.right + 3.0f;
+            m.infoFontIncRect = D2D1::RectF(incLeft, badgeTop, incLeft + kSizeBtnW, badgeBottom);
+        }
+
         m.buttons.push_back(ToolbarButton{
             ButtonId::InfoBadge,
             m.infoBadgeRect,
-            L"INFO",
+            infoPopupOpen_ ? L"INFO ▾" : L"INFO ▸",
             infoPopupOpen_,
             true,
+            false,
             false,
             false
         });
@@ -2757,8 +2915,6 @@ void WaveformWindow::Render() {
 
     if (layout.compactInfoMode && loadState_ == LoadState::Ready && audioBuffer_) {
         DrawInfoBadgeAndPopup(layout);
-    } else {
-        infoPopupOpen_ = false;
     }
 
     if (settingsOpen_) {
@@ -3195,28 +3351,49 @@ void WaveformWindow::DrawInfoBadgeAndPopup(const LayoutMetrics& layout) {
     }
 
     const bool hovered = (hoveredButton_ == ButtonId::InfoBadge);
-    const bool showPopup = infoPopupOpen_ || hovered;
 
-    // Floating INFO pill at bottom-right of waveform canvas
+    // Floating INFO pill at bottom-left of waveform canvas (defaults open, click to collapse/expand)
     const D2D1_ROUNDED_RECT pillRr = D2D1::RoundedRect(layout.infoBadgeRect, 4.0f, 4.0f);
     D2D1_COLOR_F pillBg = theme_.toolbarBg;
-    pillBg.a = 0.92f;
+    pillBg.a = 0.94f;
     brush_->SetColor(infoPopupOpen_ ? theme_.buttonActive : pillBg);
     renderTarget_->FillRoundedRectangle(pillRr, brush_.Get());
     brush_->SetColor((infoPopupOpen_ || hovered) ? theme_.accent : theme_.border);
     renderTarget_->DrawRoundedRectangle(pillRr, brush_.Get(), 1.0f);
 
+    const wchar_t* badgeLabel = infoPopupOpen_ ? L"INFO ▾" : L"INFO ▸";
     brush_->SetColor(infoPopupOpen_ ? D2D1::ColorF(D2D1::ColorF::White) : theme_.textPrimary);
     smallBtnFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
     renderTarget_->DrawTextW(
-        L"INFO",
-        4,
+        badgeLabel,
+        static_cast<UINT32>(std::wcslen(badgeLabel)),
         smallBtnFormat_.Get(),
         layout.infoBadgeRect,
         brush_.Get());
 
-    if (!showPopup) {
+    if (!infoPopupOpen_) {
         return;
+    }
+
+    // Inline A- / A+ text size pills right next to INFO badge
+    auto drawMiniBtn = [&](const D2D1_RECT_F& r, const wchar_t* label) {
+        if (r.right <= r.left) {
+            return;
+        }
+        const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(r, 3.0f, 3.0f);
+        brush_->SetColor(pillBg);
+        renderTarget_->FillRoundedRectangle(rr, brush_.Get());
+        brush_->SetColor(theme_.border);
+        renderTarget_->DrawRoundedRectangle(rr, brush_.Get(), 1.0f);
+        brush_->SetColor(theme_.textPrimary);
+        smallBtnFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        renderTarget_->DrawTextW(label, static_cast<UINT32>(std::wcslen(label)), smallBtnFormat_.Get(), r, brush_.Get());
+    };
+    drawMiniBtn(layout.infoFontDecRect, L"A-");
+    drawMiniBtn(layout.infoFontIncRect, L"A+");
+
+    if (!infoTitleFormat_ || !infoBodyFormat_) {
+        RecreateInfoTextFormats();
     }
 
     const auto& buf = *audioBuffer_;
@@ -3238,7 +3415,7 @@ void WaveformWindow::DrawInfoBadgeAndPopup(const LayoutMetrics& layout) {
 
     std::wstring markerLine;
     if (buf.markers.empty()) {
-        markerLine = L"Markers: None  (M to add)";
+        markerLine = L"Markers: None (M to add)";
     } else {
         markerLine = std::format(
             L"Markers: {} ({})",
@@ -3252,64 +3429,71 @@ void WaveformWindow::DrawInfoBadgeAndPopup(const LayoutMetrics& layout) {
     };
 
     const std::wstring peakLine = std::format(
-        L"Peak {:+.1f} dB  |  TP {:+.1f} dBTP",
+        L"Peak {:+.1f} dB | TP {:+.1f} dBTP",
         buf.peakDbfs,
         loudnessStats_.truePeakDbtp);
     const std::wstring loudLine = std::format(
-        L"LUFS {:.1f}  |  RMS {:.1f} dBFS",
+        L"LUFS {:.1f} | RMS {:.1f} dBFS",
         loudnessStats_.integratedLufs,
         loudnessStats_.rmsDbfs);
     const bool isClipping = loudnessStats_.clipped || player_.HasOutputClipped();
     const InfoRow rows[] = {
         {buf.fileName, theme_.textPrimary},
-        {std::format(L"{}  |  {:.1f} kHz  |  {}", buf.formatLabel, kHz, chLabel), theme_.textSecondary},
+        {std::format(L"{} | {:.1f} kHz | {}", buf.formatLabel, kHz, chLabel), theme_.textSecondary},
         {bitrateLine, theme_.textSecondary},
-        {std::format(L"Length: {}  ({} smp)", FormatTimecode(buf.durationSeconds), buf.frameCount), theme_.textSecondary},
+        {std::format(L"Len: {} ({} smp)", FormatTimecode(buf.durationSeconds), buf.frameCount), theme_.textSecondary},
         {loudLine, theme_.textSecondary},
         {peakLine, isClipping ? theme_.clipWarning : theme_.textPrimary},
         {markerLine, buf.markers.empty() ? theme_.textSecondary : theme_.marker}
     };
 
-    constexpr float kRowH = 18.0f;
-    constexpr float kPadX = 10.0f;
-    constexpr float kPadY = 8.0f;
-    const float maxCardW = std::max(140.0f, layout.clientRect.right - 16.0f);
-    const float cardW = std::min(maxCardW, 256.0f);
-    const float cardH = kPadY * 2.0f + static_cast<float>(std::size(rows)) * kRowH;
+    const float fontDip = std::clamp(settings_.infoFontSizeDip, 8.0f, 22.0f);
+    const float rowH = fontDip + 6.5f;
+    const float kPadX = 10.0f;
+    const float kPadY = 7.0f;
 
-    const float right = std::min(layout.infoBadgeRect.right, layout.clientRect.right - 6.0f);
-    const float left = std::max(6.0f, right - cardW);
-    const float bottom = std::max(kPadY * 2.0f + kRowH, layout.infoBadgeRect.top - 5.0f);
+    size_t maxChars = 26;
+    for (const auto& r : rows) {
+        if (r.text.size() > maxChars) {
+            maxChars = std::min<size_t>(r.text.size(), 42);
+        }
+    }
+    const float estW = static_cast<float>(maxChars) * (fontDip * 0.62f) + kPadX * 2.0f + 8.0f;
+    const float maxCardW = std::max(140.0f, layout.clientRect.right - 12.0f);
+    const float cardW = std::min(maxCardW, std::max(220.0f, estW));
+    const float cardH = kPadY * 2.0f + static_cast<float>(std::size(rows)) * rowH;
+
+    // Anchor bottom-left directly above the INFO pill, extending rightward
+    const float left = std::max(6.0f, layout.infoBadgeRect.left);
+    const float right = std::min(layout.clientRect.right - 6.0f, left + cardW);
+    const float bottom = std::max(kPadY * 2.0f + rowH, layout.infoBadgeRect.top - 5.0f);
     const float top = std::max(6.0f, bottom - cardH);
 
     const D2D1_RECT_F cardRect = D2D1::RectF(left, top, right, bottom);
     const D2D1_ROUNDED_RECT cardRr = D2D1::RoundedRect(cardRect, 6.0f, 6.0f);
 
     D2D1_COLOR_F cardBg = theme_.toolbarBg;
-    cardBg.a = 0.97f;
+    cardBg.a = 0.96f;
     brush_->SetColor(cardBg);
     renderTarget_->FillRoundedRectangle(cardRr, brush_.Get());
     brush_->SetColor(theme_.accent);
     renderTarget_->DrawRoundedRectangle(cardRr, brush_.Get(), 1.1f);
 
     renderTarget_->PushAxisAlignedClip(cardRect, D2D1_ANTIALIAS_MODE_ALIASED);
-    leftBodyFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    leftBodyFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-    monoTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
 
     for (size_t i = 0; i < std::size(rows); ++i) {
-        const float rowTop = top + kPadY + static_cast<float>(i) * kRowH;
-        const D2D1_RECT_F r = D2D1::RectF(left + kPadX, rowTop, right - kPadX, rowTop + kRowH);
+        const float rowTop = top + kPadY + static_cast<float>(i) * rowH;
+        const D2D1_RECT_F r = D2D1::RectF(left + kPadX, rowTop, right - kPadX, rowTop + rowH);
         brush_->SetColor(rows[i].color);
+        IDWriteTextFormat* fmt = (i == 0) ? infoTitleFormat_.Get() : infoBodyFormat_.Get();
         renderTarget_->DrawTextW(
             rows[i].text.c_str(),
             static_cast<UINT32>(rows[i].text.size()),
-            (i == 0) ? leftBodyFormat_.Get() : monoTextFormat_.Get(),
+            fmt,
             r,
             brush_.Get());
     }
 
-    leftBodyFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
     renderTarget_->PopAxisAlignedClip();
 }
 
@@ -3520,8 +3704,8 @@ void WaveformWindow::DrawAlsXRayView() {
 }
 
 D2D1_RECT_F WaveformWindow::ComputeSettingsPopoverRect(const LayoutMetrics& layout) const noexcept {
-    constexpr float kPopW = 296.0f;
-    const float kPopH = (settingsTab_ == SettingsTab::General) ? 202.0f : 238.0f;
+    constexpr float kPopW = 304.0f;
+    const float kPopH = (settingsTab_ == SettingsTab::General) ? 264.0f : 238.0f;
     const float w = layout.clientRect.right;
     const float right = std::max(std::min(kPopW, w - 8.0f) + 8.0f, w - 8.0f);
     const float left = std::max(8.0f, right - std::min(kPopW, std::max(220.0f, w - 16.0f)));
@@ -3539,8 +3723,6 @@ std::vector<WaveformWindow::SettingsHitZone> WaveformWindow::BuildSettingsHitZon
     zones.push_back({SettingsHitId::TabColors,  D2D1::RectF(midX + 2.0f, tabTop, pop.right - 6.0f, tabBot)});
 
     float y = tabBot + 6.0f;
-    constexpr float kRowH = 24.0f;
-    constexpr float kStepY = 26.0f;
 
     if (settingsTab_ == SettingsTab::General) {
         const SettingsHitId ids[] = {
@@ -3549,12 +3731,24 @@ std::vector<WaveformWindow::SettingsHitZone> WaveformWindow::BuildSettingsHitZon
             SettingsHitId::ToggleDefaultSnap,
             SettingsHitId::ToggleDragFades,
             SettingsHitId::ToggleLoudnessMatch,
+            SettingsHitId::ToggleAutoSaveTags,
             SettingsHitId::CycleThemeMode
         };
         for (SettingsHitId id : ids) {
-            zones.push_back({id, D2D1::RectF(pop.left + 6.0f, y, pop.right - 6.0f, y + kRowH)});
-            y += kStepY;
+            zones.push_back({id, D2D1::RectF(pop.left + 6.0f, y, pop.right - 6.0f, y + 22.0f)});
+            y += 24.0f;
         }
+        y += 2.0f;
+
+        // Info text size row: [-] [+] on the right
+        zones.push_back({SettingsHitId::InfoFontInc, D2D1::RectF(pop.right - 34.0f, y + 1.0f, pop.right - 8.0f, y + 21.0f)});
+        zones.push_back({SettingsHitId::InfoFontDec, D2D1::RectF(pop.right - 64.0f, y + 1.0f, pop.right - 38.0f, y + 21.0f)});
+        y += 26.0f;
+
+        // UI Zoom row: [-] [+] [100%] on the right
+        zones.push_back({SettingsHitId::UiScaleReset, D2D1::RectF(pop.right - 44.0f, y + 1.0f, pop.right - 8.0f, y + 21.0f)});
+        zones.push_back({SettingsHitId::UiScaleInc,   D2D1::RectF(pop.right - 74.0f, y + 1.0f, pop.right - 48.0f, y + 21.0f)});
+        zones.push_back({SettingsHitId::UiScaleDec,   D2D1::RectF(pop.right - 104.0f, y + 1.0f, pop.right - 78.0f, y + 21.0f)});
     } else {
         const SettingsHitId dspIds[] = {
             SettingsHitId::CycleNormTarget,
@@ -3674,7 +3868,7 @@ std::wstring WaveformWindow::GetTooltipTextForButton(ButtonId id) const {
         case ButtonId::Save:
             return tip(L"Atomic 24-bit WAV save (embeds cue markers)", L"Ctrl+S");
         case ButtonId::Settings:
-            return L"Settings: tooltips, theme, DSP defaults & waveform colors";
+            return tip(L"Settings: tooltips, auto-tag, UI zoom, DSP & waveform colors", L"Ctrl +/-/0");
         default:
             return {};
     }
@@ -3728,6 +3922,18 @@ void WaveformWindow::DrawSettingsPopover(const LayoutMetrics& layout) {
             brush_.Get());
     };
 
+    auto drawMiniAction = [&](SettingsHitId id, const wchar_t* label) {
+        const D2D1_RECT_F r = findZone(id);
+        const D2D1_ROUNDED_RECT br = D2D1::RoundedRect(r, 3.0f, 3.0f);
+        brush_->SetColor(hoveredSettingsItem_ == id ? theme_.buttonHover : theme_.buttonBg);
+        renderTarget_->FillRoundedRectangle(br, brush_.Get());
+        brush_->SetColor(theme_.border);
+        renderTarget_->DrawRoundedRectangle(br, brush_.Get(), 1.0f);
+        brush_->SetColor(theme_.textPrimary);
+        smallBtnFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        renderTarget_->DrawTextW(label, static_cast<UINT32>(std::wcslen(label)), smallBtnFormat_.Get(), r, brush_.Get());
+    };
+
     if (settingsTab_ == SettingsTab::General) {
         const wchar_t* themeStr = (settings_.themeMode == 1) ? L"Dark" : (settings_.themeMode == 2 ? L"Light" : L"Auto");
         drawRow(SettingsHitId::ToggleTooltips,      std::wstring(settings_.showTooltips ? L"[✓] " : L"[  ] ") + L"Show button tooltips");
@@ -3735,7 +3941,35 @@ void WaveformWindow::DrawSettingsPopover(const LayoutMetrics& layout) {
         drawRow(SettingsHitId::ToggleDefaultSnap,   std::wstring(settings_.snapZeroCrossing ? L"[✓] " : L"[  ] ") + L"Default zero-crossing snap");
         drawRow(SettingsHitId::ToggleDragFades,     std::wstring(settings_.microFadesOnDrag ? L"[✓] " : L"[  ] ") + L"Micro-fades on Drag -> Live");
         drawRow(SettingsHitId::ToggleLoudnessMatch, std::wstring(settings_.loudnessMatchEnabled ? L"[✓] " : L"[  ] ") + L"Loudness match (-14 LUFS)");
+        drawRow(SettingsHitId::ToggleAutoSaveTags,  std::wstring(settings_.autoSaveBpmKeyMetadata ? L"[✓] " : L"[  ] ") + L"Auto-save BPM/Key to file tags");
         drawRow(SettingsHitId::CycleThemeMode,      std::format(L"Theme: {}  (click to cycle)", themeStr));
+
+        // Info text size row
+        const D2D1_RECT_F infoDecR = findZone(SettingsHitId::InfoFontDec);
+        const std::wstring infoSzLbl = std::format(L"Info text size: {:.0f} pt", settings_.infoFontSizeDip);
+        brush_->SetColor(theme_.textPrimary);
+        renderTarget_->DrawTextW(
+            infoSzLbl.c_str(),
+            static_cast<UINT32>(infoSzLbl.size()),
+            leftBodyFormat_.Get(),
+            D2D1::RectF(pop.left + 12.0f, infoDecR.top, infoDecR.left - 4.0f, infoDecR.bottom),
+            brush_.Get());
+        drawMiniAction(SettingsHitId::InfoFontDec, L"-");
+        drawMiniAction(SettingsHitId::InfoFontInc, L"+");
+
+        // Overall UI Zoom row
+        const D2D1_RECT_F uiDecR = findZone(SettingsHitId::UiScaleDec);
+        const std::wstring zoomLbl = std::format(L"UI Zoom: {:.0f}%", settings_.uiScale * 100.0f);
+        brush_->SetColor(theme_.textPrimary);
+        renderTarget_->DrawTextW(
+            zoomLbl.c_str(),
+            static_cast<UINT32>(zoomLbl.size()),
+            leftBodyFormat_.Get(),
+            D2D1::RectF(pop.left + 12.0f, uiDecR.top, uiDecR.left - 4.0f, uiDecR.bottom),
+            brush_.Get());
+        drawMiniAction(SettingsHitId::UiScaleDec, L"-");
+        drawMiniAction(SettingsHitId::UiScaleInc, L"+");
+        drawMiniAction(SettingsHitId::UiScaleReset, L"100%");
     } else {
         drawRow(SettingsHitId::CycleNormTarget,  std::format(L"Normalize target: {:+.1f} dBFS", settings_.normalizeTargetDbfs));
         drawRow(SettingsHitId::CycleStripThresh, std::format(L"Strip silence: {:.0f} dBFS", settings_.stripSilenceThresholdDbfs));

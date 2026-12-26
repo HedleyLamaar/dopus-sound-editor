@@ -126,7 +126,13 @@ private:
         ToggleDefaultSnap,
         ToggleDragFades,
         ToggleLoudnessMatch,
+        ToggleAutoSaveTags,
         CycleThemeMode,
+        InfoFontDec,
+        InfoFontInc,
+        UiScaleDec,
+        UiScaleInc,
+        UiScaleReset,
         CycleNormTarget,
         CycleStripThresh,
         CycleStripPad,
@@ -176,6 +182,7 @@ private:
         ViewMode mode = ViewMode::Audio;
         ableton_core::AudioLoadResult audioResult;
         ableton_core::BufferLoudnessStats loudnessStats{};
+        std::wstring metadataTagMessage;
         ableton_core::AlsLoadResult alsResult;
     };
 
@@ -189,6 +196,8 @@ private:
         D2D1_RECT_F rulerRect{};
         D2D1_RECT_F canvasRect{};
         D2D1_RECT_F infoBadgeRect{};
+        D2D1_RECT_F infoFontDecRect{};
+        D2D1_RECT_F infoFontIncRect{};
         bool compactInfoMode = false;
         std::vector<ToolbarButton> buttons;
     };
@@ -200,9 +209,13 @@ private:
     // Direct2D / DirectWrite lifecycle
     HRESULT EnsureDeviceIndependentResources();
     HRESULT EnsureDeviceResources();
+    HRESULT RecreateInfoTextFormats();
     void DiscardDeviceResources() noexcept;
     void UpdateDpi(UINT newDpi) noexcept;
+    void ApplyEffectiveDpi() noexcept;
     void ApplyCurrentTheme() noexcept;
+    void AdjustUiScale(int direction, bool reset = false);
+    void AdjustInfoFontSize(float deltaDip);
 
     // Spectrogram bitmap cache
     void InvalidateSpectrogram() noexcept;
@@ -219,8 +232,9 @@ private:
     [[nodiscard]] int HitTestMarker(float dipX, float dipY, const LayoutMetrics& layout) const noexcept;
     [[nodiscard]] std::wstring GetTooltipTextForButton(ButtonId id) const;
     [[nodiscard]] bool IsNearSelectionEdge(float dipX, const D2D1_RECT_F& canvas, bool& outIsStart) const noexcept;
-    [[nodiscard]] float PxToDip(int px) const noexcept { return static_cast<float>(px) * 96.0f / dpi_; }
-    [[nodiscard]] int DipToPx(float dip) const noexcept { return static_cast<int>(dip * dpi_ / 96.0f + 0.5f); }
+    [[nodiscard]] float EffectiveDpi() const noexcept { return dpi_ * settings_.uiScale; }
+    [[nodiscard]] float PxToDip(int px) const noexcept { return static_cast<float>(px) * 96.0f / EffectiveDpi(); }
+    [[nodiscard]] int DipToPx(float dip) const noexcept { return static_cast<int>(dip * EffectiveDpi() / 96.0f + 0.5f); }
 
     // Selection & viewport math
     [[nodiscard]] bool HasSelection() const noexcept { return hasSelection_ && selEndFrame_ > selStartFrame_; }
@@ -311,6 +325,8 @@ private:
     Microsoft::WRL::ComPtr<IDWriteTextFormat> centerTextFormat_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> headingTextFormat_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> leftBodyFormat_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> infoTitleFormat_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> infoBodyFormat_;
 
     Microsoft::WRL::ComPtr<ID2D1HwndRenderTarget> renderTarget_;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brush_;
