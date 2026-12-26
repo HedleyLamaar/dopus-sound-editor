@@ -20,6 +20,8 @@ set(DOPUS_SDK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/dopus_sdk" CACHE PATH
 
 # Dependencies via vcpkg manifest mode
 find_package(SndFile CONFIG REQUIRED)
+find_package(ZLIB REQUIRED)
+find_package(unofficial-sqlite3 CONFIG REQUIRED)
 
 # Common Windows 11 x64 + strict Unicode compile flags
 add_library(ableton_project_options INTERFACE)
@@ -46,14 +48,23 @@ endif()
 
 # ---------------------------------------------------------------------------
 # Target 1: ableton_core (STATIC)
-# Lock-free audio I/O, libsndfile[mpeg] virtual decoding, mipmapped waveforms
+# Lock-free audio I/O, DSP, .als gzip/XML parser, EBU R128/BPM/Key analysis,
+# batch silence slicer, and SQLite3 WAL metadata cache.
 # ---------------------------------------------------------------------------
 add_library(ableton_core STATIC
     core/include/ableton_core/win32_raii.h
     core/include/ableton_core/audio_buffer.h
     core/include/ableton_core/audio_dsp.h
+    core/include/ableton_core/als_parser.h
+    core/include/ableton_core/audio_analysis.h
+    core/include/ableton_core/silence_slicer.h
+    core/include/ableton_core/cache_db.h
     core/src/audio_loader.cpp
     core/src/audio_dsp.cpp
+    core/src/als_parser.cpp
+    core/src/audio_analysis.cpp
+    core/src/silence_slicer.cpp
+    core/src/cache_db.cpp
 )
 target_include_directories(ableton_core
     PUBLIC
@@ -63,13 +74,17 @@ target_link_libraries(ableton_core
     PUBLIC
         ableton_project_options
         SndFile::sndfile
+        ZLIB::ZLIB
+        unofficial::sqlite3::sqlite3
         shlwapi.lib
+        shell32.lib
+        ole32.lib
 )
 
 # ---------------------------------------------------------------------------
 # Target 2: viewer_ui (STATIC)
-# Shared Direct2D/DirectWrite waveform child HWND + Shared-Mode WASAPI engine
-# + OLE Drag-and-Drop (CF_HDROP) to Ableton Live 12.
+# Shared Direct2D/DirectWrite waveform + .als X-Ray child HWND, Shared-Mode
+# WASAPI engine, and OLE Drag-and-Drop (CF_HDROP) to Ableton Live 12.
 # ---------------------------------------------------------------------------
 add_library(viewer_ui STATIC
     viewer_plugin/include/viewer/theme.h
@@ -101,7 +116,20 @@ target_link_libraries(viewer_ui
 )
 
 # ---------------------------------------------------------------------------
-# Target 3: waveform_sandbox (WIN32 EXECUTABLE)
+# Target 3: ableton_cli (CONSOLE EXECUTABLE)
+# Lightweight CLI companion for DOpus 13 JScript Add-ins (SQLite lookups,
+# background folder analysis, .als X-Ray JSON, and batch silence slicing).
+# ---------------------------------------------------------------------------
+add_executable(ableton_cli
+    cli_helper/main.cpp
+)
+target_link_libraries(ableton_cli
+    PRIVATE
+        ableton_core
+)
+
+# ---------------------------------------------------------------------------
+# Target 4: waveform_sandbox (WIN32 EXECUTABLE)
 # Standalone Win32 host to iterate on Direct2D + WASAPI without restarting DOpus
 # or requiring the DOpus SDK headers first.
 # ---------------------------------------------------------------------------
@@ -115,7 +143,7 @@ target_link_libraries(waveform_sandbox
 )
 
 # ---------------------------------------------------------------------------
-# Target 4: dopus_ableton_viewer (SHARED DLL)
+# Target 5: dopus_ableton_viewer (SHARED DLL)
 # Built automatically when GPSoftware's official 'viewer plugins.h' is present.
 # ---------------------------------------------------------------------------
 set(_dopus_viewer_header "")
@@ -147,7 +175,7 @@ if(_dopus_viewer_header)
 else()
     message(WARNING
         "Directory Opus Plugin SDK header ('viewer plugins.h') not found in '${DOPUS_SDK_DIR}'.\n"
-        "Skipping 'dopus_ableton_viewer.dll'; building 'ableton_core' and 'waveform_sandbox.exe' only.\n"
+        "Skipping 'dopus_ableton_viewer.dll'; building 'ableton_core', 'ableton_cli.exe', and 'waveform_sandbox.exe' only.\n"
         "Download the official SDK from https://www.gpsoft.com.au/DScripts/download.asp and copy\n"
         "'viewer plugins.h' (and 'plugin support.h') into '${DOPUS_SDK_DIR}', then re-run CMake."
     )

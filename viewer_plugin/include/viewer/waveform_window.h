@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ableton_core/als_parser.h"
 #include "ableton_core/audio_buffer.h"
 #include "ableton_core/audio_dsp.h"
 #include "viewer/theme.h"
@@ -71,6 +72,11 @@ private:
         Error
     };
 
+    enum class ViewMode {
+        Audio,
+        AlsProject
+    };
+
     enum class ButtonId {
         None,
         Play,
@@ -111,7 +117,9 @@ private:
 
     struct PendingLoadDelivery {
         uint64_t generation = 0;
-        ableton_core::AudioLoadResult result;
+        ViewMode mode = ViewMode::Audio;
+        ableton_core::AudioLoadResult audioResult;
+        ableton_core::AlsLoadResult alsResult;
     };
 
     struct LayoutMetrics {
@@ -168,6 +176,7 @@ private:
     void DrawRuler(const LayoutMetrics& layout);
     void DrawWaveform(const LayoutMetrics& layout);
     void DrawCenterMessage(const D2D1_RECT_F& rect, std::wstring_view text, bool isError);
+    void DrawAlsXRayView();
 
     // Async load coordination
     void CancelActiveLoad();
@@ -193,15 +202,21 @@ private:
     Microsoft::WRL::ComPtr<IDWriteTextFormat> monoTextFormat_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> badgeTextFormat_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> centerTextFormat_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> headingTextFormat_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> leftBodyFormat_;
 
     Microsoft::WRL::ComPtr<ID2D1HwndRenderTarget> renderTarget_;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brush_;
 
-    // Audio data, undo stack & playback engine
+    // Audio / .als data, undo stack & playback engine
     LoadState loadState_ = LoadState::Empty;
+    ViewMode viewMode_ = ViewMode::Audio;
     std::wstring currentPath_;
     std::wstring statusMessage_;
     std::shared_ptr<const ableton_core::AudioBuffer> audioBuffer_;
+    std::shared_ptr<const ableton_core::AlsProjectInfo> alsInfo_;
+    float alsScrollDip_ = 0.0f;
+    float alsMaxScrollDip_ = 0.0f;
     std::vector<std::shared_ptr<const ableton_core::AudioBuffer>> undoStack_;
     bool hasUnsavedEdits_ = false;
     WasapiPlayer player_;

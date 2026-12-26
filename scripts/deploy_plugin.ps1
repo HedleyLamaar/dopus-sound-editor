@@ -21,6 +21,8 @@ $ErrorActionPreference = "Stop"
 
 $BuildDir = Join-Path $env:LOCALAPPDATA "dopus-ableton-build\$Preset"
 $DllPath  = Join-Path $BuildDir "dopus_ableton_viewer.dll"
+$CliPath  = Join-Path $BuildDir "ableton_cli.exe"
+$CliDest  = Join-Path $env:APPDATA "GPSoftware\Directory Opus\Script AddIns\bin"
 $DestDir  = Join-Path $DOpusDir "Viewers"
 $DOpusExe = Join-Path $DOpusDir "dopus.exe"
 $DOpusRt  = Join-Path $DOpusDir "dopusrt.exe"
@@ -28,12 +30,21 @@ $DOpusRt  = Join-Path $DOpusDir "dopusrt.exe"
 if (-not $SkipBuild) {
     Write-Host "==> Configuring CMake preset '$Preset'..." -ForegroundColor Cyan
     cmake --preset $Preset
-    Write-Host "==> Building dopus_ableton_viewer..." -ForegroundColor Cyan
-    cmake --build --preset $Preset --target dopus_ableton_viewer
+    Write-Host "==> Building dopus_ableton_viewer and ableton_cli..." -ForegroundColor Cyan
+    cmake --build --preset $Preset --target dopus_ableton_viewer ableton_cli
 }
 
 if (-not (Test-Path $DllPath)) {
     throw "Built DLL not found at '$DllPath'. Ensure 'viewer plugins.h' is in third_party\dopus_sdk\ and build succeeded."
+}
+
+# Deploy ableton_cli.exe into the user's Script AddIns\bin directory (no admin required)
+if (Test-Path $CliPath) {
+    if (-not (Test-Path $CliDest)) {
+        New-Item -ItemType Directory -Path $CliDest -Force | Out-Null
+    }
+    Copy-Item -Path $CliPath -Destination (Join-Path $CliDest "ableton_cli.exe") -Force
+    Write-Host "==> Deployed CLI helper to '$CliDest\ableton_cli.exe'" -ForegroundColor Green
 }
 
 # Clean up any stale copy from %AppData%\GPSoftware\Directory Opus\Viewers\

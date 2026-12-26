@@ -1,3 +1,4 @@
+#include "ableton_core/als_parser.h"
 #include "ableton_core/audio_buffer.h"
 #include "viewer/waveform_window.h"
 
@@ -26,12 +27,12 @@ constexpr GUID kPluginGuid = {
     {0x9b, 0x18, 0xc4, 0xf2, 0xa7, 0xd5, 0xe8, 0x31}
 };
 
-constexpr DWORD kPluginVersionHigh = 0x00000002; // 0.2
+constexpr DWORD kPluginVersionHigh = 0x00000003; // 0.3
 constexpr DWORD kPluginVersionLow  = 0x00000000; // .0.0
 
-constexpr std::wstring_view kHandledExtensions = L".wav;.wave;.flac;.aiff;.aif;.aifc;.mp3";
+constexpr std::wstring_view kHandledExtensions = L".wav;.wave;.flac;.aiff;.aif;.aifc;.mp3;.als";
 constexpr std::wstring_view kPluginName        = L"Ableton Waveform Viewer";
-constexpr std::wstring_view kPluginDescription = L"Direct2D interactive audio waveform, quick DSP, drag-to-Ableton & lock-free WASAPI audition viewer.";
+constexpr std::wstring_view kPluginDescription = L"Direct2D audio waveform, quick DSP, drag-to-Ableton, WASAPI audition & .als Project X-Ray viewer.";
 constexpr std::wstring_view kPluginCopyright   = L"DOpus Ableton Suite";
 constexpr std::wstring_view kPluginUrl         = L"";
 
@@ -165,12 +166,14 @@ BOOL DVP_IdentifyFileW(
         return FALSE;
     }
 
-    if (!ableton_core::IsSupportedAudioExtension(lpszName)) {
+    const bool isAudio = ableton_core::IsSupportedAudioExtension(lpszName);
+    const bool isAls = !isAudio && ableton_core::IsAlsExtension(lpszName);
+    if (!isAudio && !isAls) {
         return FALSE;
     }
 
     lpVPFileInfo->dwFlags = DVPFIF_CanReturnViewer;
-    lpVPFileInfo->wMajorType = static_cast<WORD>(kPluginMajorType);
+    lpVPFileInfo->wMajorType = static_cast<WORD>(isAls ? DVPMajorType_Other : kPluginMajorType);
     lpVPFileInfo->wMinorType = 0;
     lpVPFileInfo->szImageSize.cx = 0;
     lpVPFileInfo->szImageSize.cy = 0;

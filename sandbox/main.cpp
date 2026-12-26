@@ -40,7 +40,7 @@ void PromptOpenAudioFile(SandboxState& state) {
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = state.hostHwnd;
-    ofn.lpstrFilter = L"Audio Files (*.wav;*.flac;*.aiff;*.aif;*.mp3)\0*.wav;*.wave;*.flac;*.aiff;*.aif;*.aifc;*.mp3\0All Files (*.*)\0*.*\0";
+    ofn.lpstrFilter = L"Audio & Ableton Sets (*.wav;*.flac;*.aiff;*.mp3;*.als)\0*.wav;*.wave;*.flac;*.aiff;*.aif;*.aifc;*.mp3;*.als\0All Files (*.*)\0*.*\0";
     ofn.lpstrFile = fileBuffer.data();
     ofn.nMaxFile = static_cast<DWORD>(fileBuffer.size());
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;

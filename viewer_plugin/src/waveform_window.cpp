@@ -165,6 +165,9 @@ void WaveformWindow::LoadFileAsync(std::wstring_view filePath) {
     SyncPlaybackTimer(false);
 
     audioBuffer_.reset();
+    alsInfo_.reset();
+    alsScrollDip_ = 0.0f;
+    alsMaxScrollDip_ = 0.0f;
     undoStack_.clear();
     hasUnsavedEdits_ = false;
     hasSelection_ = false;
@@ -173,7 +176,9 @@ void WaveformWindow::LoadFileAsync(std::wstring_view filePath) {
     toastMessage_.clear();
 
     currentPath_.assign(filePath);
-    statusMessage_ = L"Loading audio...";
+    const bool isAls = ableton_core::IsAlsExtension(filePath);
+    viewMode_ = isAls ? ViewMode::AlsProject : ViewMode::Audio;
+    statusMessage_ = isAls ? L"Parsing Ableton Live set (.als)..." : L"Loading audio...";
     loadState_ = LoadState::Loading;
     viewStartFrame_ = 0.0;
     viewEndFrame_ = 0.0;
@@ -189,17 +194,27 @@ void WaveformWindow::LoadFileAsync(std::wstring_view filePath) {
     HWND targetHwnd = hwnd_;
     std::wstring pathCopy = currentPath_;
 
-    loadThread_ = std::jthread([this, generation, cancelFlag = std::move(cancelFlag), pathCopy = std::move(pathCopy), targetHwnd]() {
-        ableton_core::AudioLoadResult loadRes = ableton_core::LoadAudioFileNoLock(pathCopy, cancelFlag.get());
+    loadThread_ = std::jthread([this, generation, isAls, cancelFlag = std::move(cancelFlag), pathCopy = std::move(pathCopy), targetHwnd]() {
+        auto delivery = std::make_unique<PendingLoadDelivery>();
+        delivery->generation = generation;
 
-        if (cancelFlag->load(std::memory_order_acquire) || loadRes.cancelled) {
-            return;
+        if (isAls) {
+            delivery->mode = ViewMode::AlsProject;
+            delivery->alsResult = ableton_core::LoadAlsProjectNoLock(pathCopy, cancelFlag.get());
+            if (cancelFlag->load(std::memory_order_acquire) || delivery->alsResult.cancelled) {
+                return;
+            }
+        } else {
+            delivery->mode = ViewMode::Audio;
+            delivery->audioResult = ableton_core::LoadAudioFileNoLock(pathCopy, cancelFlag.get());
+            if (cancelFlag->load(std::memory_order_acquire) || delivery->audioResult.cancelled) {
+                return;
+            }
         }
 
         {
             std::scoped_lock lock(pendingMutex_);
-            pendingDelivery_ = std::make_unique<PendingLoadDelivery>(
-                PendingLoadDelivery{generation, std::move(loadRes)});
+            pendingDelivery_ = std::move(delivery);
         }
 
         if (targetHwnd != nullptr && ::IsWindow(targetHwnd)) {
@@ -215,6 +230,9 @@ void WaveformWindow::Clear() {
     SyncPlaybackTimer(false);
 
     audioBuffer_.reset();
+    alsInfo_.reset();
+    alsScrollDip_ = 0.0f;
+    alsMaxScrollDip_ = 0.0f;
     undoStack_.clear();
     hasUnsavedEdits_ = false;
     hasSelection_ = false;
@@ -223,6 +241,7 @@ void WaveformWindow::Clear() {
     currentPath_.clear();
     statusMessage_.clear();
     toastMessage_.clear();
+    viewMode_ = ViewMode::Audio;
     loadState_ = LoadState::Empty;
     viewStartFrame_ = 0.0;
     viewEndFrame_ = 0.0;
@@ -263,19 +282,37 @@ void WaveformWindow::ApplyPendingLoadResult() {
         return;
     }
 
-    if (delivery->result.Ok()) {
-        audioBuffer_ = std::move(delivery->result.buffer);
+    viewMode_ = delivery->mode;
+    if (delivery->mode == ViewMode::AlsProject) {
+        audioBuffer_.reset();
+        player_.SetBuffer(nullptr);
+        if (delivery->alsResult.Ok()) {
+            alsInfo_ = std::move(delivery->alsResult.info);
+            alsScrollDip_ = 0.0f;
+            loadState_ = LoadState::Ready;
+            statusMessage_.clear();
+        } else {
+            alsInfo_.reset();
+            loadState_ = LoadState::Error;
+            statusMessage_ = delivery->alsResult.errorMessage.empty()
+                ? L"Unable to parse Ableton Live .als file."
+                : delivery->alsResult.errorMessage;
+        }
+    } else if (delivery->audioResult.Ok()) {
+        alsInfo_.reset();
+        audioBuffer_ = std::move(delivery->audioResult.buffer);
         loadState_ = LoadState::Ready;
         statusMessage_.clear();
         ClearSelection();
         ResetViewRange();
         player_.SetBuffer(audioBuffer_);
     } else {
+        alsInfo_.reset();
         audioBuffer_.reset();
         loadState_ = LoadState::Error;
-        statusMessage_ = delivery->result.errorMessage.empty()
+        statusMessage_ = delivery->audioResult.errorMessage.empty()
             ? L"Unable to decode audio file."
-            : delivery->result.errorMessage;
+            : delivery->audioResult.errorMessage;
         player_.SetBuffer(nullptr);
     }
 
@@ -668,6 +705,9 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case WM_LBUTTONDOWN: {
             ::SetFocus(hwnd_);
+            if (viewMode_ == ViewMode::AlsProject) {
+                return 0;
+            }
             const int pxX = GET_X_LPARAM(lParam);
             const int pxY = GET_Y_LPARAM(lParam);
             const float x = PxToDip(pxX);
@@ -752,6 +792,9 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         }
 
         case WM_RBUTTONDOWN: {
+            if (viewMode_ == ViewMode::AlsProject) {
+                return 0;
+            }
             // Right-click NORM button normalizes to -3.0 dBFS as a quick shortcut.
             const float x = PxToDip(GET_X_LPARAM(lParam));
             const float y = PxToDip(GET_Y_LPARAM(lParam));
@@ -764,6 +807,9 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         }
 
         case WM_LBUTTONDBLCLK: {
+            if (viewMode_ == ViewMode::AlsProject) {
+                return 0;
+            }
             const float x = PxToDip(GET_X_LPARAM(lParam));
             const float y = PxToDip(GET_Y_LPARAM(lParam));
             const LayoutMetrics layout = ComputeLayout();
@@ -775,6 +821,9 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         }
 
         case WM_MBUTTONDOWN: {
+            if (viewMode_ == ViewMode::AlsProject) {
+                return 0;
+            }
             if (loadState_ == LoadState::Ready) {
                 ::SetFocus(hwnd_);
                 pointerMode_ = PointerMode::Panning;
@@ -795,6 +844,10 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         }
 
         case WM_MOUSEMOVE: {
+            if (viewMode_ == ViewMode::AlsProject) {
+                ::SetCursor(::LoadCursorW(nullptr, IDC_ARROW));
+                return 0;
+            }
             const int pxX = GET_X_LPARAM(lParam);
             const int pxY = GET_Y_LPARAM(lParam);
             const float x = PxToDip(pxX);
@@ -873,6 +926,12 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 return 0;
             }
             const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+            if (viewMode_ == ViewMode::AlsProject) {
+                alsScrollDip_ = std::clamp(alsScrollDip_ - static_cast<float>(delta) * 0.35f, 0.0f, alsMaxScrollDip_);
+                ::InvalidateRect(hwnd_, nullptr, FALSE);
+                return 0;
+            }
+
             const bool shiftHeld = (GET_KEYSTATE_WPARAM(wParam) & MK_SHIFT) != 0;
 
             POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
@@ -893,7 +952,7 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         }
 
         case WM_KEYDOWN: {
-            if (loadState_ != LoadState::Ready) {
+            if (loadState_ != LoadState::Ready || viewMode_ != ViewMode::Audio) {
                 return 0;
             }
             const bool ctrlHeld = (::GetKeyState(VK_CONTROL) & 0x8000) != 0;
@@ -1034,6 +1093,28 @@ HRESULT WaveformWindow::EnsureDeviceIndependentResources() {
         if (FAILED(hr)) return hr;
         centerTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         centerTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+    }
+
+    if (!headingTextFormat_) {
+        HRESULT hr = dwriteFactory_->CreateTextFormat(
+            L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_BOLD,
+            DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+            15.0f, L"en-US", &headingTextFormat_);
+        if (FAILED(hr)) return hr;
+        headingTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+        headingTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        headingTextFormat_->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+    }
+
+    if (!leftBodyFormat_) {
+        HRESULT hr = dwriteFactory_->CreateTextFormat(
+            L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_REGULAR,
+            DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+            12.0f, L"en-US", &leftBodyFormat_);
+        if (FAILED(hr)) return hr;
+        leftBodyFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+        leftBodyFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        leftBodyFormat_->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
     }
 
     return S_OK;
@@ -1297,6 +1378,15 @@ void WaveformWindow::Render() {
 
     renderTarget_->BeginDraw();
     renderTarget_->Clear(theme_.background);
+
+    if (viewMode_ == ViewMode::AlsProject && loadState_ == LoadState::Ready && alsInfo_) {
+        DrawAlsXRayView();
+        const HRESULT hr = renderTarget_->EndDraw();
+        if (hr == D2DERR_RECREATE_TARGET) {
+            DiscardDeviceResources();
+        }
+        return;
+    }
 
     DrawToolbarBars(layout);
 
@@ -1646,6 +1736,195 @@ void WaveformWindow::DrawCenterMessage(const D2D1_RECT_F& rect, std::wstring_vie
         centerTextFormat_.Get(),
         rect,
         brush_.Get());
+}
+
+void WaveformWindow::DrawAlsXRayView() {
+    RECT rc{};
+    if (hwnd_ != nullptr) {
+        ::GetClientRect(hwnd_, &rc);
+    }
+    const float w = std::max(1.0f, PxToDip(rc.right - rc.left));
+    const float h = std::max(1.0f, PxToDip(rc.bottom - rc.top));
+    const float pad = 14.0f;
+    const float innerW = std::max(100.0f, w - pad * 2.0f);
+
+    const auto& info = *alsInfo_;
+
+    // Header bar
+    const float headerH = 54.0f;
+    brush_->SetColor(theme_.toolbarBg);
+    renderTarget_->FillRectangle(D2D1::RectF(0.0f, 0.0f, w, headerH), brush_.Get());
+    brush_->SetColor(theme_.border);
+    renderTarget_->DrawLine(D2D1::Point2F(0.0f, headerH - 0.5f), D2D1::Point2F(w, headerH - 0.5f), brush_.Get(), 1.0f);
+
+    brush_->SetColor(theme_.textPrimary);
+    renderTarget_->DrawTextW(
+        info.fileName.c_str(),
+        static_cast<UINT32>(info.fileName.size()),
+        headingTextFormat_.Get(),
+        D2D1::RectF(pad, 10.0f, w - pad, 34.0f),
+        brush_.Get());
+
+    const std::wstring verLine = info.liveVersion.empty() ? L"Ableton Live Set (.als)" : info.liveVersion;
+    brush_->SetColor(theme_.accent);
+    leftBodyFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+    renderTarget_->DrawTextW(
+        verLine.c_str(),
+        static_cast<UINT32>(verLine.size()),
+        leftBodyFormat_.Get(),
+        D2D1::RectF(pad, 31.0f, w - pad, 50.0f),
+        brush_.Get());
+
+    // Scrollable body
+    const D2D1_RECT_F bodyClip = D2D1::RectF(0.0f, headerH, w, h);
+    renderTarget_->PushAxisAlignedClip(bodyClip, D2D1_ANTIALIAS_MODE_ALIASED);
+
+    float y = headerH + 12.0f - alsScrollDip_;
+
+    // Summary stat cards (BPM, Key/Scale, Tracks, Samples)
+    const std::wstring bpmVal = (info.tempoBpm > 0.0) ? std::format(L"{:.1f}", info.tempoBpm) : L"--";
+    std::wstring keyVal = info.rootKey;
+    if (!keyVal.empty() && !info.scaleName.empty()) {
+        keyVal += L" " + info.scaleName;
+    } else if (keyVal.empty()) {
+        keyVal = L"--";
+    }
+    const std::wstring tracksVal = std::format(
+        L"{}M / {}A / {}G / {}R",
+        info.midiTrackCount, info.audioTrackCount, info.groupTrackCount, info.returnTrackCount);
+    const std::wstring samplesVal = info.missingSamples.empty()
+        ? std::format(L"{} OK", info.totalSampleRefs)
+        : std::format(L"{} missing / {}", info.missingSamples.size(), info.totalSampleRefs);
+
+    struct StatCard {
+        std::wstring label;
+        std::wstring value;
+        bool warn;
+    };
+    const StatCard cards[] = {
+        {L"TEMPO (BPM)", bpmVal, false},
+        {L"ROOT SCALE", keyVal, false},
+        {L"TRACKS", tracksVal, false},
+        {L"SAMPLES", samplesVal, !info.missingSamples.empty()}
+    };
+
+    const float gap = 8.0f;
+    const float cardW = std::max(80.0f, (innerW - gap * 3.0f) / 4.0f);
+    const float cardH = 48.0f;
+
+    for (size_t i = 0; i < 4; ++i) {
+        const float cx = pad + static_cast<float>(i) * (cardW + gap);
+        const D2D1_RECT_F cardRect = D2D1::RectF(cx, y, cx + cardW, y + cardH);
+        const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(cardRect, 5.0f, 5.0f);
+        brush_->SetColor(theme_.canvasBg);
+        renderTarget_->FillRoundedRectangle(rr, brush_.Get());
+        brush_->SetColor(cards[i].warn ? theme_.clipWarning : theme_.border);
+        renderTarget_->DrawRoundedRectangle(rr, brush_.Get(), 1.0f);
+
+        brush_->SetColor(theme_.textSecondary);
+        renderTarget_->DrawTextW(
+            cards[i].label.c_str(),
+            static_cast<UINT32>(cards[i].label.size()),
+            smallBtnFormat_.Get(),
+            D2D1::RectF(cx + 6.0f, y + 6.0f, cx + cardW - 6.0f, y + 20.0f),
+            brush_.Get());
+
+        brush_->SetColor(cards[i].warn ? theme_.clipWarning : theme_.textPrimary);
+        uiTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        renderTarget_->DrawTextW(
+            cards[i].value.c_str(),
+            static_cast<UINT32>(cards[i].value.size()),
+            uiTextFormat_.Get(),
+            D2D1::RectF(cx + 6.0f, y + 20.0f, cx + cardW - 6.0f, y + 42.0f),
+            brush_.Get());
+    }
+    y += cardH + 16.0f;
+
+    // Third-party VST2 / VST3 / AU plugins section
+    const std::wstring pluginHdr = std::format(L"THIRD-PARTY PLUGINS ({})", info.plugins.size());
+    brush_->SetColor(theme_.textSecondary);
+    renderTarget_->DrawTextW(
+        pluginHdr.c_str(),
+        static_cast<UINT32>(pluginHdr.size()),
+        leftBodyFormat_.Get(),
+        D2D1::RectF(pad, y, w - pad, y + 18.0f),
+        brush_.Get());
+    y += 22.0f;
+
+    if (info.plugins.empty()) {
+        brush_->SetColor(theme_.textDisabled);
+        constexpr wchar_t kNoPlugins[] = L"None detected (stock Ableton Live devices only)";
+        renderTarget_->DrawTextW(
+            kNoPlugins,
+            static_cast<UINT32>(std::wcslen(kNoPlugins)),
+            leftBodyFormat_.Get(),
+            D2D1::RectF(pad, y, w - pad, y + 20.0f),
+            brush_.Get());
+        y += 24.0f;
+    } else {
+        float px = pad;
+        const float pillH = 22.0f;
+        const float pillGap = 6.0f;
+        for (const auto& plug : info.plugins) {
+            const std::wstring chipText = std::format(L"[{}] {}", plug.format, plug.name);
+            const float chipW = std::min(innerW, std::max(72.0f, static_cast<float>(chipText.size()) * 6.8f + 18.0f));
+            if (px > pad && px + chipW > w - pad) {
+                px = pad;
+                y += pillH + pillGap;
+            }
+            const D2D1_RECT_F chipRect = D2D1::RectF(px, y, px + chipW, y + pillH);
+            const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(chipRect, 4.0f, 4.0f);
+            brush_->SetColor(theme_.buttonBg);
+            renderTarget_->FillRoundedRectangle(rr, brush_.Get());
+            brush_->SetColor(theme_.border);
+            renderTarget_->DrawRoundedRectangle(rr, brush_.Get(), 1.0f);
+
+            brush_->SetColor(theme_.textPrimary);
+            smallBtnFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            renderTarget_->DrawTextW(
+                chipText.c_str(),
+                static_cast<UINT32>(chipText.size()),
+                smallBtnFormat_.Get(),
+                chipRect,
+                brush_.Get());
+
+            px += chipW + pillGap;
+        }
+        y += pillH + 18.0f;
+    }
+
+    // Missing samples section (if any)
+    if (!info.missingSamples.empty()) {
+        const std::wstring missHdr = std::format(L"MISSING SAMPLES ({})", info.missingSamples.size());
+        brush_->SetColor(theme_.clipWarning);
+        renderTarget_->DrawTextW(
+            missHdr.c_str(),
+            static_cast<UINT32>(missHdr.size()),
+            leftBodyFormat_.Get(),
+            D2D1::RectF(pad, y, w - pad, y + 18.0f),
+            brush_.Get());
+        y += 22.0f;
+
+        monoTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        for (const auto& miss : info.missingSamples) {
+            brush_->SetColor(theme_.textPrimary);
+            renderTarget_->DrawTextW(
+                miss.c_str(),
+                static_cast<UINT32>(miss.size()),
+                monoTextFormat_.Get(),
+                D2D1::RectF(pad + 6.0f, y, w - pad, y + 18.0f),
+                brush_.Get());
+            y += 18.0f;
+        }
+        y += 12.0f;
+    }
+
+    renderTarget_->PopAxisAlignedClip();
+
+    const float totalContentH = (y + alsScrollDip_) - headerH;
+    const float visibleH = std::max(1.0f, h - headerH);
+    alsMaxScrollDip_ = std::max(0.0f, totalContentH - visibleH + 12.0f);
+    alsScrollDip_ = std::clamp(alsScrollDip_, 0.0f, alsMaxScrollDip_);
 }
 
 } // namespace viewer
