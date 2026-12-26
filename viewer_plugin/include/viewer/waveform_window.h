@@ -289,6 +289,8 @@ private:
         D2D1_RECT_F infoFontIncRect{};
         D2D1_RECT_F row1OverflowBtnRect{};
         D2D1_RECT_F row2OverflowBtnRect{};
+        D2D1_RECT_F canvasTimeRect{};
+        bool timeInCanvasBottomRight = false;
         std::vector<OverflowMenuItem> row1Overflow;
         std::vector<OverflowMenuItem> row2Overflow;
         std::vector<ToolbarButton> buttons;
@@ -322,6 +324,7 @@ private:
     [[nodiscard]] SettingsHitId HitTestSettings(float dipX, float dipY, const D2D1_RECT_F& popRect) const;
     [[nodiscard]] D2D1_RECT_F ComputeMarkerFlagRect(size_t markerIdx, const LayoutMetrics& layout) const noexcept;
     [[nodiscard]] int HitTestMarker(float dipX, float dipY, const LayoutMetrics& layout) const noexcept;
+    [[nodiscard]] std::wstring FormatActiveTimecode() const;
     [[nodiscard]] std::wstring GetTooltipTextForButton(ButtonId id) const;
     [[nodiscard]] bool IsNearSelectionEdge(float dipX, const D2D1_RECT_F& canvas, bool& outIsStart) const noexcept;
     [[nodiscard]] float EffectiveDpi() const noexcept { return dpi_ * settings_.uiScale; }

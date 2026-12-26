@@ -2712,6 +2712,23 @@ std::vector<WaveformWindow::ToolbarButton> WaveformWindow::ComputeAlsHeaderButto
     return btns;
 }
 
+std::wstring WaveformWindow::FormatActiveTimecode() const {
+    if (loadState_ != LoadState::Ready || !audioBuffer_ || audioBuffer_->sampleRate == 0) {
+        return {};
+    }
+    const double sr = static_cast<double>(audioBuffer_->sampleRate);
+    if (HasSelection()) {
+        const double selLen = static_cast<double>(selEndFrame_ - selStartFrame_) / sr;
+        return std::format(
+            L"SEL {} - {} ({:.2f}s)",
+            FormatTimecode(static_cast<double>(selStartFrame_) / sr),
+            FormatTimecode(static_cast<double>(selEndFrame_) / sr),
+            selLen);
+    }
+    const double curSec = static_cast<double>(player_.GetPlayheadFrame()) / sr;
+    return FormatTimecode(curSec) + L" / " + FormatTimecode(audioBuffer_->durationSeconds);
+}
+
 WaveformWindow::LayoutMetrics WaveformWindow::ComputeLayout() const {
     LayoutMetrics m{};
     RECT rc{};
@@ -2860,8 +2877,14 @@ WaveformWindow::LayoutMetrics WaveformWindow::ComputeLayout() const {
         timeRightEdge = ovLeft - 6.0f;
     }
 
-    if (timeRightEdge - (x + 6.0f) >= 68.0f) {
+    const std::wstring activeTimeStr = ready ? FormatActiveTimecode() : std::wstring{};
+    const float minTopTimeW = std::max(132.0f, static_cast<float>(activeTimeStr.size()) * 6.4f + 8.0f);
+    const bool timeFitsTopRow = ready && m.row1Overflow.empty() && ((timeRightEdge - (x + 6.0f)) >= minTopTimeW);
+    if (timeFitsTopRow) {
         m.timeTextRect = D2D1::RectF(x + 6.0f, 0.0f, timeRightEdge, row1H);
+        m.timeInCanvasBottomRight = false;
+    } else {
+        m.timeTextRect = D2D1::RectF(0.0f, 0.0f, 0.0f, 0.0f);
     }
 
     // Row 2: Quick DSP Toolbar + Markers (+M / -M / SLICES) + Undo / Save / Convert
@@ -2986,6 +3009,21 @@ WaveformWindow::LayoutMetrics WaveformWindow::ComputeLayout() const {
 
     m.rulerRect = D2D1::RectF(kPad, contentTop, std::max(kPad + 1.0f, w - kPad), contentTop + kRulerH);
     m.canvasRect = D2D1::RectF(kPad, m.rulerRect.bottom, std::max(kPad + 1.0f, w - kPad), contentBottom);
+
+    if (ready && !timeFitsTopRow && !activeTimeStr.empty()) {
+        m.timeInCanvasBottomRight = true;
+        constexpr float kTimeBadgeH = 20.0f;
+        constexpr float kInsetX = 6.0f;
+        constexpr float kInsetY = 5.0f;
+        const float maxBadgeW = std::max(40.0f, (m.canvasRect.right - m.canvasRect.left) - kInsetX * 2.0f);
+        const float desiredBadgeW = std::max(128.0f, static_cast<float>(activeTimeStr.size()) * 6.4f + 16.0f);
+        const float badgeW = std::min(maxBadgeW, desiredBadgeW);
+        const float bRight = m.canvasRect.right - kInsetX;
+        const float bBottom = m.canvasRect.bottom - kInsetY;
+        const float bTop = std::max(m.canvasRect.top + 4.0f, bBottom - kTimeBadgeH);
+        const float bLeft = std::max(m.canvasRect.left + kInsetX, bRight - badgeW);
+        m.canvasTimeRect = D2D1::RectF(bLeft, bTop, bRight, bBottom);
+    }
 
     if (ready) {
         constexpr float kBadgeW = 58.0f;
@@ -3354,20 +3392,9 @@ void WaveformWindow::DrawToolbarBars(const LayoutMetrics& layout) {
     }
 
     if (loadState_ == LoadState::Ready && audioBuffer_ &&
+        !layout.timeInCanvasBottomRight &&
         (layout.timeTextRect.right - layout.timeTextRect.left >= 60.0f)) {
-        const double sr = static_cast<double>(audioBuffer_->sampleRate);
-        std::wstring timeStr;
-        if (HasSelection()) {
-            const double selLen = static_cast<double>(selEndFrame_ - selStartFrame_) / sr;
-            timeStr = std::format(
-                L"SEL {} - {} ({:.2f}s)",
-                FormatTimecode(static_cast<double>(selStartFrame_) / sr),
-                FormatTimecode(static_cast<double>(selEndFrame_) / sr),
-                selLen);
-        } else {
-            const double curSec = static_cast<double>(player_.GetPlayheadFrame()) / sr;
-            timeStr = FormatTimecode(curSec) + L" / " + FormatTimecode(audioBuffer_->durationSeconds);
-        }
+        const std::wstring timeStr = FormatActiveTimecode();
 
         brush_->SetColor(HasSelection() ? theme_.accent : theme_.textPrimary);
         monoTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
@@ -3746,6 +3773,33 @@ void WaveformWindow::DrawBottomFooterAndInfoCard(const LayoutMetrics& layout) {
         layout.infoBadgeRect,
         brush_.Get());
 
+    if (layout.timeInCanvasBottomRight && (layout.canvasTimeRect.right - layout.canvasTimeRect.left > 20.0f)) {
+        std::wstring timeStr = FormatActiveTimecode();
+        if (((layout.canvasTimeRect.right - layout.canvasTimeRect.left) < 165.0f) && HasSelection() && sr > 0.0) {
+            timeStr = std::format(L"SEL {:.2f}s", static_cast<double>(selEndFrame_ - selStartFrame_) / sr);
+        }
+
+        const D2D1_ROUNDED_RECT timeRr = D2D1::RoundedRect(layout.canvasTimeRect, 4.0f, 4.0f);
+        D2D1_COLOR_F badgeBg = theme_.toolbarBg;
+        badgeBg.a = 0.90f;
+        brush_->SetColor(badgeBg);
+        renderTarget_->FillRoundedRectangle(timeRr, brush_.Get());
+        brush_->SetColor(HasSelection() ? theme_.accent : theme_.border);
+        renderTarget_->DrawRoundedRectangle(timeRr, brush_.Get(), 1.0f);
+
+        renderTarget_->PushAxisAlignedClip(layout.canvasTimeRect, D2D1_ANTIALIAS_MODE_ALIASED);
+        brush_->SetColor(HasSelection() ? theme_.accent : theme_.textPrimary);
+        monoTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        renderTarget_->DrawTextW(
+            timeStr.c_str(),
+            static_cast<UINT32>(timeStr.size()),
+            monoTextFormat_.Get(),
+            layout.canvasTimeRect,
+            brush_.Get());
+        monoTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        renderTarget_->PopAxisAlignedClip();
+    }
+
     if (!infoPopupOpen_) {
         return;
     }
@@ -3830,10 +3884,13 @@ void WaveformWindow::DrawBottomFooterAndInfoCard(const LayoutMetrics& layout) {
     const float cardW = std::min(maxCardW, std::max(220.0f, estW));
     const float cardH = kPadY * 2.0f + static_cast<float>(std::size(rows)) * rowH;
 
-    // Anchor bottom-right directly above the footer bar, flush right with the waveform box
+    // Anchor bottom-right directly above the timecode badge (when relocated) or footer bar, flush right with the waveform box
     const float right = layout.canvasRect.right;
     const float left = std::max(layout.canvasRect.left, right - cardW);
-    const float bottom = std::max(kPadY * 2.0f + rowH, layout.bottomBarRect.top - 6.0f);
+    const float cardBottomAnchor = layout.timeInCanvasBottomRight
+        ? (layout.canvasTimeRect.top - 5.0f)
+        : (layout.bottomBarRect.top - 6.0f);
+    const float bottom = std::max(kPadY * 2.0f + rowH, cardBottomAnchor);
     const float top = std::max(layout.rulerRect.top + 4.0f, bottom - cardH);
 
     const D2D1_RECT_F cardRect = D2D1::RectF(left, top, right, bottom);

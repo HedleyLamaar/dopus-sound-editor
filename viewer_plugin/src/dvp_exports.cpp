@@ -28,7 +28,7 @@ constexpr GUID kPluginGuid = {
 };
 
 constexpr DWORD kPluginVersionHigh = 0x00000009; // 0.9
-constexpr DWORD kPluginVersionLow  = 0x00000000; // .0.0
+constexpr DWORD kPluginVersionLow  = 0x00010000; // .1.0
 
 constexpr std::wstring_view kHandledExtensions = L".wav;.wave;.flac;.aiff;.aif;.aifc;.mp3;.ogg;.als";
 constexpr std::wstring_view kPluginName        = L"Ableton Waveform Viewer";
