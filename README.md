@@ -1,4 +1,4 @@
-<img width="731" height="1018" alt="image" src="https://github.com/user-attachments/assets/3ccca55e-d361-4034-a1a6-11b06fa35068" />
+<img width="366" height="509" alt="image" src="https://github.com/user-attachments/assets/3ccca55e-d361-4034-a1a6-11b06fa35068" />
 
 # DOpus Sound Editor for Ableton v1.0.0 (Windows x64)
 
