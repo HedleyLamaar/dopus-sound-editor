@@ -27,7 +27,7 @@ constexpr GUID kPluginGuid = {
     {0x9b, 0x18, 0xc4, 0xf2, 0xa7, 0xd5, 0xe8, 0x31}
 };
 
-constexpr DWORD kPluginVersionHigh = 0x00000003; // 0.3
+constexpr DWORD kPluginVersionHigh = 0x00000004; // 0.4
 constexpr DWORD kPluginVersionLow  = 0x00000000; // .0.0
 
 constexpr std::wstring_view kHandledExtensions = L".wav;.wave;.flac;.aiff;.aif;.aifc;.mp3;.als";

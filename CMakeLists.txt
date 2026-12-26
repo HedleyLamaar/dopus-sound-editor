@@ -87,6 +87,7 @@ target_link_libraries(ableton_core
 # WASAPI engine, and OLE Drag-and-Drop (CF_HDROP) to Ableton Live 12.
 # ---------------------------------------------------------------------------
 add_library(viewer_ui STATIC
+    viewer_plugin/include/viewer/settings.h
     viewer_plugin/include/viewer/theme.h
     viewer_plugin/include/viewer/wasapi_player.h
     viewer_plugin/include/viewer/ole_drag_drop.h

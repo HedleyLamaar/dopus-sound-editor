@@ -19,10 +19,13 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+$RepoRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
 $BuildDir = Join-Path $env:LOCALAPPDATA "dopus-ableton-build\$Preset"
 $DllPath  = Join-Path $BuildDir "dopus_ableton_viewer.dll"
 $CliPath  = Join-Path $BuildDir "ableton_cli.exe"
-$CliDest  = Join-Path $env:APPDATA "GPSoftware\Directory Opus\Script AddIns\bin"
+$AddInDir = Join-Path $env:APPDATA "GPSoftware\Directory Opus\Script AddIns"
+$CliDest  = Join-Path $AddInDir "bin"
+$JsSrc    = Join-Path $RepoRoot "script_addin\AbletonSuite.js"
 $DestDir  = Join-Path $DOpusDir "Viewers"
 $DOpusExe = Join-Path $DOpusDir "dopus.exe"
 $DOpusRt  = Join-Path $DOpusDir "dopusrt.exe"
@@ -38,7 +41,14 @@ if (-not (Test-Path $DllPath)) {
     throw "Built DLL not found at '$DllPath'. Ensure 'viewer plugins.h' is in third_party\dopus_sdk\ and build succeeded."
 }
 
-# Deploy ableton_cli.exe into the user's Script AddIns\bin directory (no admin required)
+# Deploy ableton_cli.exe and AbletonSuite.js into the user's Script AddIns directory (no admin required)
+if (-not (Test-Path $AddInDir)) {
+    New-Item -ItemType Directory -Path $AddInDir -Force | Out-Null
+}
+if (Test-Path $JsSrc) {
+    Copy-Item -Path $JsSrc -Destination (Join-Path $AddInDir "AbletonSuite.js") -Force
+    Write-Host "==> Deployed Script Add-in to '$AddInDir\AbletonSuite.js'" -ForegroundColor Green
+}
 if (Test-Path $CliPath) {
     if (-not (Test-Path $CliDest)) {
         New-Item -ItemType Directory -Path $CliDest -Force | Out-Null

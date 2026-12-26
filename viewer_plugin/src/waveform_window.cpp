@@ -150,7 +150,10 @@ HWND WaveformWindow::Create(
 WaveformWindow::WaveformWindow(CreateKey, bool compactPreviewMode, CustomMessageHook customHook)
     : compactPreviewMode_(compactPreviewMode),
       customHook_(std::move(customHook)),
-      theme_(DetectSystemTheme()) {}
+      theme_(DetectSystemTheme()) {
+    settings_.Load();
+    snapToZeroCrossing_ = settings_.snapZeroCrossing;
+}
 
 WaveformWindow::~WaveformWindow() {
     CancelActiveLoad();
@@ -478,7 +481,7 @@ void WaveformWindow::BeginDragSelectionToAbleton() {
 
     const uint64_t startF = HasSelection() ? selStartFrame_ : 0;
     const uint64_t endF = HasSelection() ? selEndFrame_ : audioBuffer_->frameCount;
-    const bool microFade = HasSelection();
+    const bool microFade = HasSelection() && settings_.microFadesOnDrag;
 
     std::wstring err;
     const std::wstring bouncePath = ableton_core::BounceSelectionToTempWav(
@@ -506,7 +509,74 @@ void WaveformWindow::BeginDragSelectionToAbleton() {
     }
 }
 
+void WaveformWindow::ExecuteSettingsItem(SettingsItem item) {
+    switch (item) {
+        case SettingsItem::ToggleTooltips:
+            settings_.showTooltips = !settings_.showTooltips;
+            settings_.Save();
+            if (!settings_.showTooltips) {
+                HideTooltip();
+            }
+            ShowToast(settings_.showTooltips ? L"Tooltips: ON" : L"Tooltips: OFF", false);
+            break;
+
+        case SettingsItem::ToggleDefaultSnap:
+            settings_.snapZeroCrossing = !settings_.snapZeroCrossing;
+            snapToZeroCrossing_ = settings_.snapZeroCrossing;
+            settings_.Save();
+            ShowToast(snapToZeroCrossing_ ? L"Default snap: ON" : L"Default snap: OFF", false);
+            break;
+
+        case SettingsItem::ToggleDragFades:
+            settings_.microFadesOnDrag = !settings_.microFadesOnDrag;
+            settings_.Save();
+            ShowToast(settings_.microFadesOnDrag ? L"Drag micro-fades: ON" : L"Drag micro-fades: OFF", false);
+            break;
+
+        case SettingsItem::ToggleNormTarget:
+            settings_.normalizeTargetDbfs = (settings_.normalizeTargetDbfs <= -2.0f) ? -0.1f : -3.0f;
+            settings_.Save();
+            ShowToast(std::format(L"Norm target: {:+.1f} dBFS", settings_.normalizeTargetDbfs), false);
+            break;
+
+        default:
+            break;
+    }
+}
+
+void WaveformWindow::ResetTooltipTimer(ButtonId hovered) {
+    if (!settings_.showTooltips || settingsOpen_ || hovered == ButtonId::None) {
+        HideTooltip();
+        return;
+    }
+    if (hovered != tooltipButton_) {
+        tooltipButton_ = hovered;
+        tooltipVisible_ = false;
+        if (hwnd_ != nullptr && ::IsWindow(hwnd_)) {
+            ::SetTimer(hwnd_, kTooltipTimerId, 420, nullptr);
+        }
+    }
+}
+
+void WaveformWindow::HideTooltip() noexcept {
+    if (hwnd_ != nullptr && ::IsWindow(hwnd_)) {
+        ::KillTimer(hwnd_, kTooltipTimerId);
+    }
+    tooltipButton_ = ButtonId::None;
+    tooltipVisible_ = false;
+}
+
 void WaveformWindow::ExecuteButtonAction(ButtonId id, bool shiftHeld) {
+    if (id == ButtonId::Settings) {
+        settingsOpen_ = !settingsOpen_;
+        hoveredSettingsItem_ = SettingsItem::None;
+        HideTooltip();
+        if (hwnd_ != nullptr) {
+            ::InvalidateRect(hwnd_, nullptr, FALSE);
+        }
+        return;
+    }
+
     if (loadState_ != LoadState::Ready || !audioBuffer_) {
         return;
     }
@@ -543,7 +613,7 @@ void WaveformWindow::ExecuteButtonAction(ButtonId id, bool shiftHeld) {
             break;
 
         case ButtonId::DspNormalize: {
-            const float targetDb = shiftHeld ? -3.0f : -0.1f;
+            const float targetDb = shiftHeld ? -3.0f : settings_.normalizeTargetDbfs;
             ApplyDspResult(ableton_core::DspNormalizePeak(*audioBuffer_, targetDb, selA, selB), false);
             break;
         }
@@ -634,6 +704,7 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             player_.Stop();
             SyncPlaybackTimer(false);
             ::KillTimer(hwnd_, kToastTimerId);
+            ::KillTimer(hwnd_, kTooltipTimerId);
             DiscardDeviceResources();
             return 0;
         }
@@ -688,7 +759,23 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 ::InvalidateRect(hwnd_, nullptr, FALSE);
                 return 0;
             }
+            if (wParam == kTooltipTimerId) {
+                ::KillTimer(hwnd_, kTooltipTimerId);
+                if (settings_.showTooltips && !settingsOpen_ && tooltipButton_ != ButtonId::None) {
+                    tooltipVisible_ = true;
+                    ::InvalidateRect(hwnd_, nullptr, FALSE);
+                }
+                return 0;
+            }
             break;
+        }
+
+        case WM_MOUSELEAVE: {
+            hoveredButton_ = ButtonId::None;
+            hoveredSettingsItem_ = SettingsItem::None;
+            HideTooltip();
+            ::InvalidateRect(hwnd_, nullptr, FALSE);
+            return 0;
         }
 
         case kMsgLoadComplete: {
@@ -716,7 +803,35 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             const bool altHeld = (::GetKeyState(VK_MENU) & 0x8000) != 0;
 
             const LayoutMetrics layout = ComputeLayout();
+
+            if (settingsOpen_) {
+                const D2D1_RECT_F popRect = ComputeSettingsPopoverRect(layout);
+                const SettingsItem item = HitTestSettingsItem(x, y, popRect);
+                if (item != SettingsItem::None) {
+                    ExecuteSettingsItem(item);
+                    ::InvalidateRect(hwnd_, nullptr, FALSE);
+                    return 0;
+                }
+                if (HitTestButton(x, y, layout) == ButtonId::Settings) {
+                    settingsOpen_ = false;
+                    hoveredSettingsItem_ = SettingsItem::None;
+                    ::InvalidateRect(hwnd_, nullptr, FALSE);
+                    return 0;
+                }
+                settingsOpen_ = false;
+                hoveredSettingsItem_ = SettingsItem::None;
+                ::InvalidateRect(hwnd_, nullptr, FALSE);
+                if (PointInRect(x, y, popRect)) {
+                    return 0;
+                }
+            }
+
             const ButtonId btn = HitTestButton(x, y, layout);
+
+            if (btn == ButtonId::Settings) {
+                ExecuteButtonAction(btn, shiftHeld);
+                return 0;
+            }
 
             if (btn == ButtonId::DragToLive) {
                 if (loadState_ == LoadState::Ready) {
@@ -848,13 +963,31 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 ::SetCursor(::LoadCursorW(nullptr, IDC_ARROW));
                 return 0;
             }
+
+            TRACKMOUSEEVENT tme{};
+            tme.cbSize = sizeof(tme);
+            tme.dwFlags = TME_LEAVE;
+            tme.hwndTrack = hwnd_;
+            ::TrackMouseEvent(&tme);
+
             const int pxX = GET_X_LPARAM(lParam);
             const int pxY = GET_Y_LPARAM(lParam);
             const float x = PxToDip(pxX);
             const float y = PxToDip(pxY);
             const LayoutMetrics layout = ComputeLayout();
 
+            if (settingsOpen_) {
+                const D2D1_RECT_F popRect = ComputeSettingsPopoverRect(layout);
+                const SettingsItem item = HitTestSettingsItem(x, y, popRect);
+                if (item != hoveredSettingsItem_) {
+                    hoveredSettingsItem_ = item;
+                    ::InvalidateRect(hwnd_, nullptr, FALSE);
+                }
+                return 0;
+            }
+
             if (pointerMode_ == PointerMode::PendingDragToLive) {
+                HideTooltip();
                 const int dx = std::abs(pxX - dragAnchorPx_.x);
                 const int dy = std::abs(pxY - dragAnchorPx_.y);
                 const int dragThreshX = ::GetSystemMetrics(SM_CXDRAG);
@@ -916,7 +1049,10 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             const ButtonId btn = HitTestButton(x, y, layout);
             if (btn != hoveredButton_) {
                 hoveredButton_ = btn;
+                ResetTooltipTimer(btn);
                 ::InvalidateRect(hwnd_, nullptr, FALSE);
+            } else if (btn != ButtonId::None && !tooltipVisible_) {
+                ResetTooltipTimer(btn);
             }
             return 0;
         }
@@ -979,7 +1115,12 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                     ExecuteButtonAction(ButtonId::Snap, false);
                     return 0;
                 case VK_ESCAPE:
-                    ClearSelection();
+                    if (settingsOpen_) {
+                        settingsOpen_ = false;
+                        hoveredSettingsItem_ = SettingsItem::None;
+                    } else {
+                        ClearSelection();
+                    }
                     ::InvalidateRect(hwnd_, nullptr, FALSE);
                     return 0;
                 case VK_HOME:
@@ -1212,8 +1353,21 @@ WaveformWindow::LayoutMetrics WaveformWindow::ComputeLayout() const {
     addRow1Btn(ButtonId::Snap, 48.0f, L"SNAP", snapToZeroCrossing_, ready);
     addRow1Btn(ButtonId::DragToLive, 90.0f, L"DRAG -> LIVE", false, ready, true);
 
-    m.timeTextRect = D2D1::RectF(x + 6.0f, 0.0f, std::min(x + 210.0f, w - kPad), row1H);
-    m.specTextRect = D2D1::RectF(std::min(m.timeTextRect.right + 6.0f, w - kPad), 0.0f, w - kPad, row1H);
+    constexpr float kSettingsW = 42.0f;
+    const float settingsLeft = std::max(x + 6.0f, w - kPad - kSettingsW);
+    m.buttons.push_back(ToolbarButton{
+        ButtonId::Settings,
+        D2D1::RectF(settingsLeft, r1Top, settingsLeft + kSettingsW, r1Bot),
+        L"OPT",
+        settingsOpen_,
+        true,
+        false,
+        false
+    });
+
+    const float textMaxRight = std::max(x + 6.0f, settingsLeft - 8.0f);
+    m.timeTextRect = D2D1::RectF(x + 6.0f, 0.0f, std::min(x + 210.0f, textMaxRight), row1H);
+    m.specTextRect = D2D1::RectF(std::min(m.timeTextRect.right + 6.0f, textMaxRight), 0.0f, textMaxRight, row1H);
 
     // Row 2: Quick DSP Toolbar + Undo / Save
     float dx = kPad;
@@ -1412,6 +1566,12 @@ void WaveformWindow::Render() {
 
     brush_->SetColor(theme_.border);
     renderTarget_->DrawRectangle(outerBox, brush_.Get(), 1.0f);
+
+    if (settingsOpen_) {
+        DrawSettingsPopover(layout);
+    } else if (tooltipVisible_ && settings_.showTooltips) {
+        DrawTooltipOverlay(layout);
+    }
 
     const HRESULT hr = renderTarget_->EndDraw();
     if (hr == D2DERR_RECREATE_TARGET) {
@@ -1925,6 +2085,168 @@ void WaveformWindow::DrawAlsXRayView() {
     const float visibleH = std::max(1.0f, h - headerH);
     alsMaxScrollDip_ = std::max(0.0f, totalContentH - visibleH + 12.0f);
     alsScrollDip_ = std::clamp(alsScrollDip_, 0.0f, alsMaxScrollDip_);
+}
+
+D2D1_RECT_F WaveformWindow::ComputeSettingsPopoverRect(const LayoutMetrics& layout) const noexcept {
+    constexpr float kPopW = 240.0f;
+    constexpr float kRowH = 26.0f;
+    constexpr float kPopH = kRowH * 4.0f + 12.0f;
+    const float w = layout.clientRect.right;
+    const float right = std::max(kPopW + 8.0f, w - 8.0f);
+    const float left = std::max(8.0f, right - kPopW);
+    const float top = layout.transportBarRect.bottom + 2.0f;
+    return D2D1::RectF(left, top, right, top + kPopH);
+}
+
+WaveformWindow::SettingsItem WaveformWindow::HitTestSettingsItem(
+    float dipX,
+    float dipY,
+    const D2D1_RECT_F& popoverRect) const noexcept {
+    if (!PointInRect(dipX, dipY, popoverRect)) {
+        return SettingsItem::None;
+    }
+    const float relY = dipY - (popoverRect.top + 6.0f);
+    if (relY < 0.0f) {
+        return SettingsItem::None;
+    }
+    const int idx = static_cast<int>(relY / 26.0f);
+    switch (idx) {
+        case 0: return SettingsItem::ToggleTooltips;
+        case 1: return SettingsItem::ToggleDefaultSnap;
+        case 2: return SettingsItem::ToggleDragFades;
+        case 3: return SettingsItem::ToggleNormTarget;
+        default: return SettingsItem::None;
+    }
+}
+
+std::wstring WaveformWindow::GetTooltipTextForButton(ButtonId id) const {
+    switch (id) {
+        case ButtonId::Play:
+            return L"Play / Pause audition (Space) — WASAPI Shared Mode";
+        case ButtonId::Loop:
+            return L"Loop playback (L) — loops selected region if active";
+        case ButtonId::Snap:
+            return L"Snap selection boundaries to zero crossings (Z)";
+        case ButtonId::DragToLive:
+            return L"Hold & drag to Ableton Live 12 (or Alt+Drag selection)";
+        case ButtonId::DspTrim:
+            return L"Crop waveform to the highlighted selection";
+        case ButtonId::DspStrip:
+            return L"Strip leading & trailing silence (-48 dBFS, 5 ms pad)";
+        case ButtonId::DspNormalize:
+            return std::format(
+                L"Normalize peak to {:+.1f} dBFS (Shift / Right-Click = -3.0 dB)",
+                settings_.normalizeTargetDbfs);
+        case ButtonId::DspDcOffset:
+            return L"Remove per-channel DC offset";
+        case ButtonId::DspSplitLR:
+            return L"Export stereo audio as dual-mono _L.wav & _R.wav";
+        case ButtonId::DspMono:
+            return L"Sum stereo / multi-channel audio down to mono";
+        case ButtonId::DspReverse:
+            return L"Reverse selection (or full file)";
+        case ButtonId::DspMicroFade:
+            return L"Apply 3 ms raised-cosine micro-fades";
+        case ButtonId::Undo:
+            return L"Undo last edit (Ctrl+Z)";
+        case ButtonId::Save:
+            return L"Atomic 24-bit WAV save (Ctrl+S)";
+        case ButtonId::Settings:
+            return L"Viewer settings (toggle tooltips, snap, norm target)";
+        default:
+            return {};
+    }
+}
+
+void WaveformWindow::DrawSettingsPopover(const LayoutMetrics& layout) {
+    const D2D1_RECT_F pop = ComputeSettingsPopoverRect(layout);
+    const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(pop, 6.0f, 6.0f);
+
+    brush_->SetColor(theme_.toolbarBg);
+    renderTarget_->FillRoundedRectangle(rr, brush_.Get());
+    brush_->SetColor(theme_.accent);
+    renderTarget_->DrawRoundedRectangle(rr, brush_.Get(), 1.25f);
+
+    struct RowDef {
+        SettingsItem id;
+        std::wstring label;
+    };
+    const RowDef rows[] = {
+        {SettingsItem::ToggleTooltips,
+         std::wstring(settings_.showTooltips ? L"[✓] " : L"[  ] ") + L"Show button tooltips"},
+        {SettingsItem::ToggleDefaultSnap,
+         std::wstring(settings_.snapZeroCrossing ? L"[✓] " : L"[  ] ") + L"Default zero-crossing snap"},
+        {SettingsItem::ToggleDragFades,
+         std::wstring(settings_.microFadesOnDrag ? L"[✓] " : L"[  ] ") + L"Micro-fades on Drag -> Live"},
+        {SettingsItem::ToggleNormTarget,
+         std::format(L"Norm target: {:+.1f} dBFS  (click)", settings_.normalizeTargetDbfs)}
+    };
+
+    leftBodyFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    leftBodyFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+
+    for (size_t i = 0; i < 4; ++i) {
+        const float rowTop = pop.top + 6.0f + static_cast<float>(i) * 26.0f;
+        const D2D1_RECT_F rowRect = D2D1::RectF(pop.left + 4.0f, rowTop, pop.right - 4.0f, rowTop + 24.0f);
+        if (hoveredSettingsItem_ == rows[i].id) {
+            brush_->SetColor(theme_.buttonHover);
+            renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(rowRect, 4.0f, 4.0f), brush_.Get());
+        }
+        brush_->SetColor(theme_.textPrimary);
+        renderTarget_->DrawTextW(
+            rows[i].label.c_str(),
+            static_cast<UINT32>(rows[i].label.size()),
+            leftBodyFormat_.Get(),
+            D2D1::RectF(rowRect.left + 8.0f, rowRect.top, rowRect.right - 6.0f, rowRect.bottom),
+            brush_.Get());
+    }
+    leftBodyFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+}
+
+void WaveformWindow::DrawTooltipOverlay(const LayoutMetrics& layout) {
+    const std::wstring text = GetTooltipTextForButton(tooltipButton_);
+    if (text.empty()) {
+        return;
+    }
+
+    D2D1_RECT_F anchor{};
+    bool found = false;
+    for (const auto& btn : layout.buttons) {
+        if (btn.id == tooltipButton_) {
+            anchor = btn.rect;
+            found = true;
+            break;
+        }
+    }
+    if (!found) {
+        return;
+    }
+
+    const float maxW = std::max(120.0f, layout.clientRect.right - 16.0f);
+    const float tipW = std::min(maxW, std::max(110.0f, static_cast<float>(text.size()) * 6.3f + 18.0f));
+    constexpr float kTipH = 24.0f;
+
+    float left = anchor.left;
+    if (left + tipW > layout.clientRect.right - 8.0f) {
+        left = std::max(8.0f, layout.clientRect.right - 8.0f - tipW);
+    }
+    const float top = std::min(anchor.bottom + 5.0f, layout.clientRect.bottom - kTipH - 4.0f);
+    const D2D1_RECT_F tipRect = D2D1::RectF(left, top, left + tipW, top + kTipH);
+    const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(tipRect, 4.0f, 4.0f);
+
+    brush_->SetColor(theme_.toolbarBg);
+    renderTarget_->FillRoundedRectangle(rr, brush_.Get());
+    brush_->SetColor(theme_.accent);
+    renderTarget_->DrawRoundedRectangle(rr, brush_.Get(), 1.0f);
+
+    brush_->SetColor(theme_.textPrimary);
+    smallBtnFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+    renderTarget_->DrawTextW(
+        text.c_str(),
+        static_cast<UINT32>(text.size()),
+        smallBtnFormat_.Get(),
+        tipRect,
+        brush_.Get());
 }
 
 } // namespace viewer

@@ -3,6 +3,7 @@
 #include "ableton_core/als_parser.h"
 #include "ableton_core/audio_buffer.h"
 #include "ableton_core/audio_dsp.h"
+#include "viewer/settings.h"
 #include "viewer/theme.h"
 #include "viewer/wasapi_player.h"
 
@@ -92,7 +93,16 @@ private:
         DspReverse,
         DspMicroFade,
         Undo,
-        Save
+        Save,
+        Settings
+    };
+
+    enum class SettingsItem {
+        None,
+        ToggleTooltips,
+        ToggleDefaultSnap,
+        ToggleDragFades,
+        ToggleNormTarget
     };
 
     enum class PointerMode {
@@ -146,6 +156,9 @@ private:
     // Layout & hit testing
     [[nodiscard]] LayoutMetrics ComputeLayout() const;
     [[nodiscard]] ButtonId HitTestButton(float dipX, float dipY, const LayoutMetrics& layout) const noexcept;
+    [[nodiscard]] D2D1_RECT_F ComputeSettingsPopoverRect(const LayoutMetrics& layout) const noexcept;
+    [[nodiscard]] SettingsItem HitTestSettingsItem(float dipX, float dipY, const D2D1_RECT_F& popoverRect) const noexcept;
+    [[nodiscard]] std::wstring GetTooltipTextForButton(ButtonId id) const;
     [[nodiscard]] bool IsNearSelectionEdge(float dipX, const D2D1_RECT_F& canvas, bool& outIsStart) const noexcept;
     [[nodiscard]] float PxToDip(int px) const noexcept { return static_cast<float>(px) * 96.0f / dpi_; }
 
@@ -162,12 +175,15 @@ private:
 
     // DSP, Undo, Save, and OLE Drag-and-Drop
     void ExecuteButtonAction(ButtonId id, bool shiftHeld);
+    void ExecuteSettingsItem(SettingsItem item);
     void ApplyDspResult(ableton_core::DspResult result, bool clearSelectionAfter);
     void PerformUndo();
     void PerformSaveAtomic();
     void PerformSplitStereo();
     void BeginDragSelectionToAbleton();
     void ShowToast(std::wstring message, bool isError = false);
+    void ResetTooltipTimer(ButtonId hovered);
+    void HideTooltip() noexcept;
 
     // Rendering
     void Render();
@@ -177,6 +193,8 @@ private:
     void DrawWaveform(const LayoutMetrics& layout);
     void DrawCenterMessage(const D2D1_RECT_F& rect, std::wstring_view text, bool isError);
     void DrawAlsXRayView();
+    void DrawTooltipOverlay(const LayoutMetrics& layout);
+    void DrawSettingsPopover(const LayoutMetrics& layout);
 
     // Async load coordination
     void CancelActiveLoad();
@@ -187,6 +205,7 @@ private:
     static constexpr UINT kMsgPlaybackState = WM_APP + 0x411;
     static constexpr UINT_PTR kPlayheadTimerId = 1;
     static constexpr UINT_PTR kToastTimerId = 2;
+    static constexpr UINT_PTR kTooltipTimerId = 3;
 
     HWND hwnd_ = nullptr;
     bool compactPreviewMode_ = true;
@@ -233,7 +252,13 @@ private:
     uint64_t selStartFrame_ = 0;
     uint64_t selEndFrame_ = 0;
 
-    // Pointer interaction state
+    // Pointer, tooltip & settings popover state
+    ViewerSettings settings_{};
+    bool settingsOpen_ = false;
+    SettingsItem hoveredSettingsItem_ = SettingsItem::None;
+    bool tooltipVisible_ = false;
+    ButtonId tooltipButton_ = ButtonId::None;
+
     ButtonId hoveredButton_ = ButtonId::None;
     PointerMode pointerMode_ = PointerMode::None;
     POINT dragAnchorPx_{0, 0};
