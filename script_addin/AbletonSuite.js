@@ -1,4 +1,6 @@
 // AbletonSuite.js — Directory Opus 13 Script Add-in (Windows Active Scripting JScript / ES5)
+// Author: Berkeley Goodloe (https://github.com/HedleyLamaar/dopus-ableton-suite)
+// Platform: Windows 10 / 11 (x64 only). License: AS-IS Use Policy — see LICENSE.md.
 // Companions the native C++20 Ableton Waveform Viewer DLL and ableton_cli.exe helper.
 //
 // Features:
@@ -10,9 +12,10 @@
 
 function OnInit(initData) {
     initData.name = "Ableton Live 12 Suite";
-    initData.version = "0.7";
-    initData.copyright = "DOpus Ableton Suite";
-    initData.desc = "SQLite-cached BPM, Key/Camelot, LUFS, Peak, Format, .asd status, .als info columns, .asd sidecar sync, batch silence slicing, auto-tag BPM/Key metadata, and Key/BPM smart-rename.";
+    initData.version = "1.0.0";
+    initData.copyright = "Berkeley Goodloe";
+    initData.url = "https://github.com/HedleyLamaar/dopus-ableton-suite";
+    initData.desc = "SQLite-cached BPM, Key/Camelot, LUFS, Peak, Format, .asd status, .als info columns, .asd sidecar sync, batch silence slicing, auto-tag BPM/Key metadata, and Key/BPM smart-rename (Windows x64).";
     initData.default_enable = true;
     initData.min_version = "13.0";
 

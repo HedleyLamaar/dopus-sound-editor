@@ -6,7 +6,9 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cwchar>
 #include <format>
+#include <iterator>
 #include <string>
 
 namespace viewer {
@@ -32,6 +34,11 @@ struct ViewerSettings {
     // 0 = use theme default; otherwise 0x00RRGGBB
     uint32_t wavePrimaryRgb = 0;
     uint32_t waveSecondaryRgb = 0;
+
+    // Cached GitHub update check metadata ([Update] section)
+    uint64_t lastUpdateCheckUnix = 0;
+    std::wstring latestKnownVersion;
+    std::wstring latestDownloadUrl;
 
     [[nodiscard]] static std::wstring GetSettingsFilePath() {
         PWSTR localAppData = nullptr;
@@ -102,6 +109,18 @@ struct ViewerSettings {
 
         wavePrimaryRgb = ::GetPrivateProfileIntW(L"Viewer", L"WavePrimaryRgb", 0, path.c_str()) & 0x00FFFFFFu;
         waveSecondaryRgb = ::GetPrivateProfileIntW(L"Viewer", L"WaveSecondaryRgb", 0, path.c_str()) & 0x00FFFFFFu;
+
+        wchar_t buf[512]{};
+        ::GetPrivateProfileStringW(L"Update", L"LastCheckUnix", L"0", buf, static_cast<DWORD>(std::size(buf)), path.c_str());
+        lastUpdateCheckUnix = std::wcstoull(buf, nullptr, 10);
+
+        buf[0] = L'\0';
+        ::GetPrivateProfileStringW(L"Update", L"LatestVersion", L"", buf, static_cast<DWORD>(std::size(buf)), path.c_str());
+        latestKnownVersion = buf;
+
+        buf[0] = L'\0';
+        ::GetPrivateProfileStringW(L"Update", L"DownloadUrl", L"", buf, static_cast<DWORD>(std::size(buf)), path.c_str());
+        latestDownloadUrl = buf;
     }
 
     void Save() const noexcept {
@@ -136,6 +155,11 @@ struct ViewerSettings {
         writeInt(L"SpecDisplayMode", specDisplayMode);
         writeUint(L"WavePrimaryRgb", wavePrimaryRgb);
         writeUint(L"WaveSecondaryRgb", waveSecondaryRgb);
+
+        const std::wstring lastCheckStr = std::to_wstring(lastUpdateCheckUnix);
+        ::WritePrivateProfileStringW(L"Update", L"LastCheckUnix", lastCheckStr.c_str(), path.c_str());
+        ::WritePrivateProfileStringW(L"Update", L"LatestVersion", latestKnownVersion.c_str(), path.c_str());
+        ::WritePrivateProfileStringW(L"Update", L"DownloadUrl", latestDownloadUrl.c_str(), path.c_str());
     }
 };
 

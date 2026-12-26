@@ -1,13 +1,16 @@
 cmake_minimum_required(VERSION 3.25)
 
 project(dopus_ableton_suite
-    VERSION 0.1.0
-    DESCRIPTION "Directory Opus 13 Viewer Plugin and Ableton Live 12 Production Suite"
+    VERSION 1.0.0
+    DESCRIPTION "Directory Opus 13 Viewer Plugin and Ableton Live 12 Production Suite (Windows 10/11 x64 only)"
     LANGUAGES CXX
 )
 
 if(NOT WIN32)
-    message(FATAL_ERROR "dopus-ableton-suite targets Windows 11 x64 (MSVC / Win32 / Direct2D / WASAPI).")
+    message(FATAL_ERROR "dopus-ableton-suite targets Windows 10/11 x64 (MSVC / Win32 / Direct2D / WASAPI).")
+endif()
+if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
+    message(FATAL_ERROR "dopus-ableton-suite supports 64-bit Windows (x64) only.")
 endif()
 
 set(CMAKE_CXX_STANDARD 20)
@@ -93,11 +96,14 @@ target_link_libraries(ableton_core
 # WASAPI engine, and OLE Drag-and-Drop (CF_HDROP) to Ableton Live 12.
 # ---------------------------------------------------------------------------
 add_library(viewer_ui STATIC
+    viewer_plugin/include/viewer/app_info.h
     viewer_plugin/include/viewer/settings.h
     viewer_plugin/include/viewer/theme.h
+    viewer_plugin/include/viewer/update_checker.h
     viewer_plugin/include/viewer/wasapi_player.h
     viewer_plugin/include/viewer/ole_drag_drop.h
     viewer_plugin/include/viewer/waveform_window.h
+    viewer_plugin/src/update_checker.cpp
     viewer_plugin/src/wasapi_player.cpp
     viewer_plugin/src/ole_drag_drop.cpp
     viewer_plugin/src/waveform_window.cpp
@@ -116,6 +122,7 @@ target_link_libraries(viewer_ui
         avrt.lib
         uxtheme.lib
         comdlg32.lib
+        winhttp.lib
         shell32.lib
         user32.lib
         gdi32.lib

@@ -5,8 +5,10 @@
 #include "ableton_core/audio_converter.h"
 #include "ableton_core/audio_dsp.h"
 #include "ableton_core/spectrogram.h"
+#include "viewer/app_info.h"
 #include "viewer/settings.h"
 #include "viewer/theme.h"
+#include "viewer/update_checker.h"
 #include "viewer/wasapi_player.h"
 
 #include <windows.h>
@@ -110,6 +112,7 @@ private:
         Row2Overflow,
         Settings,
         InfoBadge,
+        UpdateBanner,
         AlsOpenLive,
         AlsMissingDir,
         AlsCopyList,
@@ -173,13 +176,15 @@ private:
 
     enum class SettingsTab {
         General = 0,
-        ColorsAndDsp = 1
+        ColorsAndDsp = 1,
+        About = 2
     };
 
     enum class SettingsHitId {
         None,
         TabGeneral,
         TabColors,
+        TabAbout,
         ToggleTooltips,
         ToggleShortcutHints,
         ToggleDefaultSnap,
@@ -206,7 +211,11 @@ private:
         PresetSecondary0,
         PresetSecondary1,
         PresetSecondary2,
-        PresetSecondary3
+        PresetSecondary3,
+        AboutOpenGitHub,
+        AboutOpenUsePolicy,
+        AboutCheckUpdate,
+        AboutDownloadUpdate
     };
 
     enum class PointerMode {
@@ -291,6 +300,7 @@ private:
         D2D1_RECT_F row2OverflowBtnRect{};
         D2D1_RECT_F canvasTimeRect{};
         bool timeInCanvasBottomRight = false;
+        D2D1_RECT_F updateBannerRect{};
         std::vector<OverflowMenuItem> row1Overflow;
         std::vector<OverflowMenuItem> row2Overflow;
         std::vector<ToolbarButton> buttons;
@@ -409,6 +419,13 @@ private:
     [[nodiscard]] std::vector<OverflowHitZone> BuildOverflowHitZones(const D2D1_RECT_F& menuRect, const std::vector<OverflowMenuItem>& items) const;
     [[nodiscard]] ButtonId HitTestOverflowMenu(float dipX, float dipY, const LayoutMetrics& layout, bool& outInsideMenu) const;
     void DrawOverflowMenu(const LayoutMetrics& layout);
+    void DrawUpdateBanner(const LayoutMetrics& layout);
+
+    // Async update checking & browser helper
+    void StartUpdateCheckAsync(bool manual);
+    void CancelActiveUpdateCheck();
+    void ApplyPendingUpdateResult();
+    void OpenUrlInBrowser(std::wstring_view url) const;
 
     // Async load coordination
     void CancelActiveLoad();
@@ -418,6 +435,7 @@ private:
     static constexpr UINT kMsgLoadComplete = WM_APP + 0x410;
     static constexpr UINT kMsgPlaybackState = WM_APP + 0x411;
     static constexpr UINT kMsgConvertComplete = WM_APP + 0x412;
+    static constexpr UINT kMsgUpdateCheckComplete = WM_APP + 0x413;
     static constexpr UINT_PTR kPlayheadTimerId = 1;
     static constexpr UINT_PTR kToastTimerId = 2;
     static constexpr UINT_PTR kTooltipTimerId = 3;
@@ -506,6 +524,17 @@ private:
     std::jthread convertThread_;
     std::mutex pendingConvertMutex_;
     std::unique_ptr<ableton_core::ConvertResult> pendingConvertResult_;
+
+    // GitHub update checker state & background worker
+    bool updateAvailable_ = false;
+    bool updateCheckBusy_ = false;
+    std::wstring updateLatestVersion_;
+    std::wstring updateDownloadUrl_{kGitHubReleasesUrl};
+    std::wstring updateStatusText_;
+    std::shared_ptr<CancelableWinHttp> updateCancelCtrl_;
+    std::jthread updateThread_;
+    std::mutex pendingUpdateMutex_;
+    std::unique_ptr<UpdateCheckResult> pendingUpdateResult_;
 
     ButtonId hoveredButton_ = ButtonId::None;
     PointerMode pointerMode_ = PointerMode::None;

@@ -16,3 +16,6 @@ vcpkg_installed/
 
 # Official GPSoftware SDK headers (downloaded locally by user)
 third_party/dopus_sdk/*.h
+
+# Installer build outputs
+dist/

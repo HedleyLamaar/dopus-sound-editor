@@ -199,12 +199,34 @@ WaveformWindow::WaveformWindow(CreateKey, bool compactPreviewMode, CustomMessage
     settings_.Load();
     snapToZeroCrossing_ = settings_.snapZeroCrossing;
     infoPopupOpen_ = settings_.infoBoxOpen;
+    if (!settings_.latestKnownVersion.empty() &&
+        IsRemoteVersionNewer(
+            settings_.latestKnownVersion,
+            kAppVersionMajor,
+            kAppVersionMinor,
+            kAppVersionPatch)) {
+        updateAvailable_ = true;
+        updateLatestVersion_ = settings_.latestKnownVersion;
+        const std::wstring repoPrefix = std::wstring(kGitHubRepoUrl) + L"/";
+        if (settings_.latestDownloadUrl == kGitHubRepoUrl ||
+            settings_.latestDownloadUrl.starts_with(repoPrefix)) {
+            updateDownloadUrl_ = settings_.latestDownloadUrl;
+        } else {
+            updateDownloadUrl_ = std::wstring(kGitHubReleasesUrl);
+        }
+        updateStatusText_ = std::format(L"Update available: v{}", updateLatestVersion_);
+    } else {
+        updateAvailable_ = false;
+        updateDownloadUrl_ = std::wstring(kGitHubReleasesUrl);
+        updateStatusText_ = std::format(L"Up to date (v{})", kAppVersionString);
+    }
     customPalette_.fill(RGB(128, 128, 128));
     ApplyCurrentTheme();
 }
 
 WaveformWindow::~WaveformWindow() {
     CommitInlineMarkerRename(true);
+    CancelActiveUpdateCheck();
     CancelActiveConvert();
     CancelActiveLoad();
     player_.Stop();
@@ -1312,6 +1334,9 @@ void WaveformWindow::ExecuteSettingsItem(SettingsHitId item) {
         case SettingsHitId::TabColors:
             settingsTab_ = SettingsTab::ColorsAndDsp;
             return;
+        case SettingsHitId::TabAbout:
+            settingsTab_ = SettingsTab::About;
+            return;
 
         case SettingsHitId::ToggleTooltips:
             settings_.showTooltips = !settings_.showTooltips;
@@ -1459,6 +1484,22 @@ void WaveformWindow::ExecuteSettingsItem(SettingsHitId item) {
             break;
         }
 
+        case SettingsHitId::AboutOpenGitHub:
+            OpenUrlInBrowser(kGitHubRepoUrl);
+            break;
+
+        case SettingsHitId::AboutOpenUsePolicy:
+            OpenUrlInBrowser(kUsePolicyUrl);
+            break;
+
+        case SettingsHitId::AboutDownloadUpdate:
+            OpenUrlInBrowser(updateDownloadUrl_.empty() ? kGitHubReleasesUrl : updateDownloadUrl_);
+            break;
+
+        case SettingsHitId::AboutCheckUpdate:
+            StartUpdateCheckAsync(true);
+            break;
+
         default:
             break;
     }
@@ -1542,6 +1583,11 @@ void WaveformWindow::ExecuteButtonAction(ButtonId id, bool shiftHeld, bool right
     if (id == ButtonId::ClipBadge) {
         player_.ClearClipHold();
         ShowToast(L"Cleared clip-hold indicator", false);
+        return;
+    }
+
+    if (id == ButtonId::UpdateBanner) {
+        OpenUrlInBrowser(updateDownloadUrl_.empty() ? kGitHubReleasesUrl : updateDownloadUrl_);
         return;
     }
 
@@ -1712,10 +1758,19 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                     ::PostMessageW(hwnd, kMsgPlaybackState, isPlaying ? 1u : 0u, 0);
                 }
             });
+            {
+                const uint64_t nowUnix = CurrentUnixTimeSeconds();
+                if (settings_.lastUpdateCheckUnix == 0 ||
+                    nowUnix < settings_.lastUpdateCheckUnix ||
+                    nowUnix >= settings_.lastUpdateCheckUnix + 86400ULL) {
+                    StartUpdateCheckAsync(false);
+                }
+            }
             return 0;
         }
 
         case WM_DESTROY: {
+            CancelActiveUpdateCheck();
             CancelActiveConvert();
             CancelActiveLoad();
             player_.SetStateCallback(nullptr);
@@ -1807,6 +1862,11 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case kMsgConvertComplete: {
             ApplyPendingConvertResult();
+            return 0;
+        }
+
+        case kMsgUpdateCheckComplete: {
+            ApplyPendingUpdateResult();
             return 0;
         }
 
@@ -1944,7 +2004,7 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
 
             const ButtonId btn = HitTestButton(x, y, layout);
 
-            if (btn == ButtonId::Settings || btn == ButtonId::InfoBadge) {
+            if (btn == ButtonId::Settings || btn == ButtonId::InfoBadge || btn == ButtonId::UpdateBanner) {
                 ExecuteButtonAction(btn, shiftHeld);
                 return 0;
             }
@@ -2206,6 +2266,7 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                     hoveredSettingsItem_ = item;
                     ::InvalidateRect(hwnd_, nullptr, FALSE);
                 }
+                ::SetCursor(::LoadCursorW(nullptr, item != SettingsHitId::None ? IDC_HAND : IDC_ARROW));
                 return 0;
             }
 
@@ -2294,8 +2355,11 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 ::InvalidateRect(hwnd_, nullptr, FALSE);
             }
 
+            const ButtonId btn = HitTestButton(x, y, layout);
             bool dummyStart = false;
-            if (hoveredMkr >= 0) {
+            if (btn == ButtonId::UpdateBanner) {
+                ::SetCursor(::LoadCursorW(nullptr, IDC_HAND));
+            } else if (hoveredMkr >= 0) {
                 ::SetCursor(::LoadCursorW(nullptr, IDC_SIZEWE));
             } else if (loadState_ == LoadState::Ready &&
                        PointInRect(x, y, layout.canvasRect) &&
@@ -2305,7 +2369,6 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 ::SetCursor(::LoadCursorW(nullptr, IDC_ARROW));
             }
 
-            const ButtonId btn = HitTestButton(x, y, layout);
             if (btn != hoveredButton_) {
                 hoveredButton_ = btn;
                 ResetTooltipTimer(btn);
@@ -3025,6 +3088,27 @@ WaveformWindow::LayoutMetrics WaveformWindow::ComputeLayout() const {
         m.canvasTimeRect = D2D1::RectF(bLeft, bTop, bRight, bBottom);
     }
 
+    if (updateAvailable_ && (m.canvasRect.right - m.canvasRect.left) >= 72.0f) {
+        const float canvasW = m.canvasRect.right - m.canvasRect.left;
+        const float bw = std::min(126.0f, canvasW - 12.0f);
+        const float cx = 0.5f * (m.canvasRect.left + m.canvasRect.right);
+        m.updateBannerRect = D2D1::RectF(
+            cx - bw * 0.5f,
+            m.canvasRect.top + 5.0f,
+            cx + bw * 0.5f,
+            m.canvasRect.top + 25.0f);
+        m.buttons.push_back(ToolbarButton{
+            ButtonId::UpdateBanner,
+            m.updateBannerRect,
+            L"Update Available",
+            false,
+            true,
+            false,
+            false,
+            false
+        });
+    }
+
     if (ready) {
         constexpr float kBadgeW = 58.0f;
         constexpr float kBadgeH = 18.0f;
@@ -3071,6 +3155,10 @@ WaveformWindow::ButtonId WaveformWindow::HitTestButton(
     float dipX,
     float dipY,
     const LayoutMetrics& layout) const noexcept {
+    if (layout.updateBannerRect.right > layout.updateBannerRect.left &&
+        PointInRect(dipX, dipY, layout.updateBannerRect)) {
+        return ButtonId::UpdateBanner;
+    }
     // Test InfoBadge first so it takes precedence cleanly inside the footer bar.
     if (layout.infoBadgeRect.right > layout.infoBadgeRect.left && PointInRect(dipX, dipY, layout.infoBadgeRect)) {
         return ButtonId::InfoBadge;
@@ -3272,6 +3360,7 @@ void WaveformWindow::Render() {
     renderTarget_->DrawRectangle(outerBox, brush_.Get(), 1.0f);
 
     DrawBottomFooterAndInfoCard(layout);
+    DrawUpdateBanner(layout);
 
     if (convertOpen_) {
         DrawConvertOverlay(layout);
@@ -3385,7 +3474,7 @@ void WaveformWindow::DrawToolbarBars(const LayoutMetrics& layout) {
         1.0f);
 
     for (const auto& btn : layout.buttons) {
-        if (btn.id == ButtonId::InfoBadge) {
+        if (btn.id == ButtonId::InfoBadge || btn.id == ButtonId::UpdateBanner) {
             continue;
         }
         DrawButton(btn);
@@ -4128,8 +4217,10 @@ void WaveformWindow::DrawAlsXRayView() {
 }
 
 D2D1_RECT_F WaveformWindow::ComputeSettingsPopoverRect(const LayoutMetrics& layout) const noexcept {
-    constexpr float kPopW = 304.0f;
-    const float kPopH = (settingsTab_ == SettingsTab::General) ? 264.0f : 238.0f;
+    constexpr float kPopW = 326.0f;
+    const float kPopH = (settingsTab_ == SettingsTab::General)
+        ? 264.0f
+        : (settingsTab_ == SettingsTab::ColorsAndDsp ? 238.0f : 282.0f);
     const float w = layout.clientRect.right;
     const float right = std::max(std::min(kPopW, w - 8.0f) + 8.0f, w - 8.0f);
     const float left = std::max(8.0f, right - std::min(kPopW, std::max(220.0f, w - 16.0f)));
@@ -4140,11 +4231,17 @@ D2D1_RECT_F WaveformWindow::ComputeSettingsPopoverRect(const LayoutMetrics& layo
 
 std::vector<WaveformWindow::SettingsHitZone> WaveformWindow::BuildSettingsHitZones(const D2D1_RECT_F& pop) const {
     std::vector<SettingsHitZone> zones;
-    const float midX = 0.5f * (pop.left + pop.right);
     const float tabTop = pop.top + 6.0f;
     const float tabBot = tabTop + 22.0f;
-    zones.push_back({SettingsHitId::TabGeneral, D2D1::RectF(pop.left + 6.0f, tabTop, midX - 2.0f, tabBot)});
-    zones.push_back({SettingsHitId::TabColors,  D2D1::RectF(midX + 2.0f, tabTop, pop.right - 6.0f, tabBot)});
+    const float innerW = (pop.right - pop.left) - 12.0f;
+    const float tabGap = 4.0f;
+    const float tabW = (innerW - tabGap * 2.0f) / 3.0f;
+    const float t0 = pop.left + 6.0f;
+    const float t1 = t0 + tabW + tabGap;
+    const float t2 = t1 + tabW + tabGap;
+    zones.push_back({SettingsHitId::TabGeneral, D2D1::RectF(t0, tabTop, t0 + tabW, tabBot)});
+    zones.push_back({SettingsHitId::TabColors,  D2D1::RectF(t1, tabTop, t1 + tabW, tabBot)});
+    zones.push_back({SettingsHitId::TabAbout,   D2D1::RectF(t2, tabTop, pop.right - 6.0f, tabBot)});
 
     float y = tabBot + 6.0f;
 
@@ -4173,7 +4270,7 @@ std::vector<WaveformWindow::SettingsHitZone> WaveformWindow::BuildSettingsHitZon
         zones.push_back({SettingsHitId::UiScaleReset, D2D1::RectF(pop.right - 44.0f, y + 1.0f, pop.right - 8.0f, y + 21.0f)});
         zones.push_back({SettingsHitId::UiScaleInc,   D2D1::RectF(pop.right - 74.0f, y + 1.0f, pop.right - 48.0f, y + 21.0f)});
         zones.push_back({SettingsHitId::UiScaleDec,   D2D1::RectF(pop.right - 104.0f, y + 1.0f, pop.right - 78.0f, y + 21.0f)});
-    } else {
+    } else if (settingsTab_ == SettingsTab::ColorsAndDsp) {
         const SettingsHitId dspIds[] = {
             SettingsHitId::CycleNormTarget,
             SettingsHitId::CycleStripThresh,
@@ -4215,6 +4312,24 @@ std::vector<WaveformWindow::SettingsHitZone> WaveformWindow::BuildSettingsHitZon
 
         // Reset colors button
         zones.push_back({SettingsHitId::ResetColors, D2D1::RectF(pop.left + 8.0f, y, pop.right - 8.0f, y + 22.0f)});
+    } else {
+        // About tab link & update buttons (aligned with DrawSettingsPopover)
+        const float midX = 0.5f * (pop.left + pop.right);
+        const float linkTop = pop.top + 161.0f;
+        const float linkBot = linkTop + 24.0f;
+        zones.push_back({SettingsHitId::AboutOpenGitHub,    D2D1::RectF(pop.left + 10.0f, linkTop, midX - 3.0f, linkBot)});
+        zones.push_back({SettingsHitId::AboutOpenUsePolicy, D2D1::RectF(midX + 3.0f, linkTop, pop.right - 10.0f, linkBot)});
+
+        const float divY = linkBot + 9.0f;
+        if (updateAvailable_) {
+            const float dlTop = divY + 28.0f;
+            zones.push_back({SettingsHitId::AboutDownloadUpdate, D2D1::RectF(pop.left + 10.0f, dlTop, pop.right - 10.0f, dlTop + 24.0f)});
+            const float chkTop = dlTop + 29.0f;
+            zones.push_back({SettingsHitId::AboutCheckUpdate,    D2D1::RectF(pop.left + 10.0f, chkTop, pop.right - 10.0f, chkTop + 22.0f)});
+        } else {
+            const float chkTop = divY + 31.0f;
+            zones.push_back({SettingsHitId::AboutCheckUpdate,    D2D1::RectF(pop.left + 10.0f, chkTop, pop.right - 10.0f, chkTop + 24.0f)});
+        }
     }
     return zones;
 }
@@ -4294,7 +4409,11 @@ std::wstring WaveformWindow::GetTooltipTextForButton(ButtonId id) const {
         case ButtonId::Convert:
             return tip(L"Convert / export to WAV, FLAC, AIFF, MP3, or OGG with custom settings", L"Ctrl+Shift+C");
         case ButtonId::Settings:
-            return tip(L"Settings: tooltips, auto-tag, UI zoom, DSP & waveform colors", L"Ctrl +/-/0");
+            return tip(L"Settings: tooltips, auto-tag, UI zoom, DSP, colors & About", L"Ctrl +/-/0");
+        case ButtonId::UpdateBanner:
+            return std::format(
+                L"Update available (v{}) — click to open GitHub download page",
+                updateLatestVersion_.empty() ? L"latest" : updateLatestVersion_);
         default:
             return {};
     }
@@ -4329,6 +4448,23 @@ void WaveformWindow::DrawSettingsPopover(const LayoutMetrics& layout) {
     };
     drawTab(SettingsHitId::TabGeneral, L"General", settingsTab_ == SettingsTab::General);
     drawTab(SettingsHitId::TabColors, L"DSP & Colors", settingsTab_ == SettingsTab::ColorsAndDsp);
+
+    // About tab (highlights with yellow border + dot when an update is available)
+    {
+        const D2D1_RECT_F aboutR = findZone(SettingsHitId::TabAbout);
+        const bool aboutActive = (settingsTab_ == SettingsTab::About);
+        const D2D1_ROUNDED_RECT tr = D2D1::RoundedRect(aboutR, 4.0f, 4.0f);
+        brush_->SetColor(aboutActive ? theme_.buttonActive : (hoveredSettingsItem_ == SettingsHitId::TabAbout ? theme_.buttonHover : theme_.buttonBg));
+        renderTarget_->FillRoundedRectangle(tr, brush_.Get());
+        if (updateAvailable_ && !aboutActive) {
+            brush_->SetColor(RgbHex(0xFACC15));
+            renderTarget_->DrawRoundedRectangle(tr, brush_.Get(), 1.2f);
+        }
+        const wchar_t* aboutLbl = (updateAvailable_ && !aboutActive) ? L"About ●" : L"About";
+        brush_->SetColor(aboutActive ? D2D1::ColorF(D2D1::ColorF::White) : theme_.textPrimary);
+        smallBtnFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        renderTarget_->DrawTextW(aboutLbl, static_cast<UINT32>(std::wcslen(aboutLbl)), smallBtnFormat_.Get(), aboutR, brush_.Get());
+    }
 
     leftBodyFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     leftBodyFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
@@ -4396,7 +4532,7 @@ void WaveformWindow::DrawSettingsPopover(const LayoutMetrics& layout) {
         drawMiniAction(SettingsHitId::UiScaleDec, L"-");
         drawMiniAction(SettingsHitId::UiScaleInc, L"+");
         drawMiniAction(SettingsHitId::UiScaleReset, L"100%");
-    } else {
+    } else if (settingsTab_ == SettingsTab::ColorsAndDsp) {
         drawRow(SettingsHitId::CycleNormTarget,  std::format(L"Normalize target: {:+.1f} dBFS", settings_.normalizeTargetDbfs));
         drawRow(SettingsHitId::CycleStripThresh, std::format(L"Strip silence: {:.0f} dBFS", settings_.stripSilenceThresholdDbfs));
         drawRow(SettingsHitId::CycleStripPad,    std::format(L"Strip pad margin: {:.0f} ms", settings_.stripSilencePadMs));
@@ -4427,7 +4563,7 @@ void WaveformWindow::DrawSettingsPopover(const LayoutMetrics& layout) {
             renderTarget_->DrawRoundedRectangle(prr, brush_.Get(), 1.25f);
             brush_->SetColor(theme_.textPrimary);
             smallBtnFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-            renderTarget_->DrawTextW(L"Pick...", 7, smallBtnFormat_.Get(), pickR, brush_.Get());
+            renderTarget_->DrawTextW(L"Pick...", static_cast<UINT32>(std::wcslen(L"Pick...")), smallBtnFormat_.Get(), pickR, brush_.Get());
         };
 
         smallBtnFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
@@ -4444,7 +4580,100 @@ void WaveformWindow::DrawSettingsPopover(const LayoutMetrics& layout) {
         renderTarget_->FillRoundedRectangle(rrr, brush_.Get());
         brush_->SetColor(theme_.textSecondary);
         smallBtnFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-        renderTarget_->DrawTextW(L"Reset Waveform Colors", 21, smallBtnFormat_.Get(), resetR, brush_.Get());
+        constexpr wchar_t kResetLbl[] = L"Reset Waveform Colors";
+        renderTarget_->DrawTextW(kResetLbl, static_cast<UINT32>(std::wcslen(kResetLbl)), smallBtnFormat_.Get(), resetR, brush_.Get());
+    } else {
+        // About tab
+        float y = pop.top + 38.0f;
+        auto drawAboutLine = [&](std::wstring_view text, const D2D1_COLOR_F& color, float h, IDWriteTextFormat* fmt) {
+            brush_->SetColor(color);
+            renderTarget_->DrawTextW(
+                text.data(),
+                static_cast<UINT32>(text.size()),
+                fmt,
+                D2D1::RectF(pop.left + 12.0f, y, pop.right - 12.0f, y + h),
+                brush_.Get());
+            y += h;
+        };
+
+        const std::wstring titleLine = std::format(L"{} v{}", kSuiteName, kAppVersionString);
+        drawAboutLine(titleLine, theme_.accent, 22.0f, leftBodyFormat_.Get());
+
+        const std::wstring authorLine = std::format(L"Author: {}", kAuthorName);
+        drawAboutLine(authorLine, theme_.textPrimary, 19.0f, leftBodyFormat_.Get());
+        drawAboutLine(L"Platform: Windows 10 / 11 (x64 only)", theme_.textSecondary, 18.0f, leftBodyFormat_.Get());
+        drawAboutLine(std::format(L"Contact: GitHub (@{})", kGitHubOwner), theme_.textSecondary, 18.0f, leftBodyFormat_.Get());
+
+        y += 6.0f;
+        smallBtnFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        drawAboutLine(L"Provided AS-IS, no warranty. Free to use", theme_.textSecondary, 16.0f, smallBtnFormat_.Get());
+        drawAboutLine(L"untouched; edits may not be attributed to author.", theme_.textSecondary, 16.0f, smallBtnFormat_.Get());
+
+        y += 8.0f;
+        const D2D1_RECT_F ghR = findZone(SettingsHitId::AboutOpenGitHub);
+        const D2D1_RECT_F polR = findZone(SettingsHitId::AboutOpenUsePolicy);
+        auto drawLinkBtn = [&](const D2D1_RECT_F& r, SettingsHitId id, const wchar_t* label) {
+            const D2D1_ROUNDED_RECT br = D2D1::RoundedRect(r, 4.0f, 4.0f);
+            brush_->SetColor(hoveredSettingsItem_ == id ? theme_.buttonHover : theme_.buttonBg);
+            renderTarget_->FillRoundedRectangle(br, brush_.Get());
+            brush_->SetColor(hoveredSettingsItem_ == id ? theme_.accent : theme_.border);
+            renderTarget_->DrawRoundedRectangle(br, brush_.Get(), 1.0f);
+            brush_->SetColor(theme_.textPrimary);
+            smallBtnFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            renderTarget_->DrawTextW(label, static_cast<UINT32>(std::wcslen(label)), smallBtnFormat_.Get(), r, brush_.Get());
+        };
+        drawLinkBtn(ghR, SettingsHitId::AboutOpenGitHub, L"GitHub Page ↗");
+        drawLinkBtn(polR, SettingsHitId::AboutOpenUsePolicy, L"Use Policy ↗");
+
+        const float divY = ghR.bottom + 9.0f;
+        brush_->SetColor(theme_.border);
+        renderTarget_->DrawLine(
+            D2D1::Point2F(pop.left + 10.0f, divY),
+            D2D1::Point2F(pop.right - 10.0f, divY),
+            brush_.Get(),
+            1.0f);
+
+        const std::wstring statusLine = updateStatusText_.empty()
+            ? std::format(L"Up to date (v{})", kAppVersionString)
+            : updateStatusText_;
+        const D2D1_COLOR_F statusColor = updateAvailable_
+            ? RgbHex(0xFACC15)
+            : (updateCheckBusy_ ? theme_.accent : theme_.textSecondary);
+        leftBodyFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        brush_->SetColor(statusColor);
+        renderTarget_->DrawTextW(
+            statusLine.c_str(),
+            static_cast<UINT32>(statusLine.size()),
+            leftBodyFormat_.Get(),
+            D2D1::RectF(pop.left + 10.0f, divY + 6.0f, pop.right - 10.0f, divY + 25.0f),
+            brush_.Get());
+        leftBodyFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+
+        if (updateAvailable_) {
+            const D2D1_RECT_F dlR = findZone(SettingsHitId::AboutDownloadUpdate);
+            const D2D1_ROUNDED_RECT drr = D2D1::RoundedRect(dlR, 4.0f, 4.0f);
+            brush_->SetColor(hoveredSettingsItem_ == SettingsHitId::AboutDownloadUpdate ? RgbHex(0xFDE047) : RgbHex(0xFACC15));
+            renderTarget_->FillRoundedRectangle(drr, brush_.Get());
+            brush_->SetColor(RgbHex(0xA16207));
+            renderTarget_->DrawRoundedRectangle(drr, brush_.Get(), 1.0f);
+            const std::wstring dlLabel = updateLatestVersion_.empty()
+                ? L"Update Available — Download ↗"
+                : std::format(L"Update Available (v{}) — Download ↗", updateLatestVersion_);
+            brush_->SetColor(D2D1::ColorF(0.05f, 0.05f, 0.05f, 1.0f));
+            smallBtnFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            renderTarget_->DrawTextW(
+                dlLabel.c_str(),
+                static_cast<UINT32>(dlLabel.size()),
+                smallBtnFormat_.Get(),
+                dlR,
+                brush_.Get());
+
+            const D2D1_RECT_F chkR = findZone(SettingsHitId::AboutCheckUpdate);
+            drawLinkBtn(chkR, SettingsHitId::AboutCheckUpdate, updateCheckBusy_ ? L"Checking..." : L"Re-check for Update");
+        } else {
+            const D2D1_RECT_F chkR = findZone(SettingsHitId::AboutCheckUpdate);
+            drawLinkBtn(chkR, SettingsHitId::AboutCheckUpdate, updateCheckBusy_ ? L"Checking..." : L"Check for Update");
+        }
     }
 
     leftBodyFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
@@ -5607,6 +5836,130 @@ void WaveformWindow::DrawOverflowMenu(const LayoutMetrics& layout) {
 
     renderTarget_->PopAxisAlignedClip();
     leftBodyFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+}
+
+void WaveformWindow::DrawUpdateBanner(const LayoutMetrics& layout) {
+    if (!updateAvailable_ || layout.updateBannerRect.right <= layout.updateBannerRect.left) {
+        return;
+    }
+
+    const bool hovered = (hoveredButton_ == ButtonId::UpdateBanner);
+    const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(layout.updateBannerRect, 4.0f, 4.0f);
+    brush_->SetColor(hovered ? RgbHex(0xFDE047) : RgbHex(0xFACC15));
+    renderTarget_->FillRoundedRectangle(rr, brush_.Get());
+    brush_->SetColor(RgbHex(0xA16207));
+    renderTarget_->DrawRoundedRectangle(rr, brush_.Get(), 1.0f);
+
+    renderTarget_->PushAxisAlignedClip(layout.updateBannerRect, D2D1_ANTIALIAS_MODE_ALIASED);
+    constexpr wchar_t kBannerText[] = L"Update Available";
+    brush_->SetColor(D2D1::ColorF(0.05f, 0.05f, 0.05f, 1.0f));
+    smallBtnFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+    renderTarget_->DrawTextW(
+        kBannerText,
+        static_cast<UINT32>(std::wcslen(kBannerText)),
+        smallBtnFormat_.Get(),
+        layout.updateBannerRect,
+        brush_.Get());
+    renderTarget_->PopAxisAlignedClip();
+}
+
+void WaveformWindow::StartUpdateCheckAsync(bool manual) {
+    if (updateCheckBusy_) {
+        return;
+    }
+    if (updateThread_.joinable()) {
+        updateThread_.join();
+    }
+
+    auto cancelCtrl = std::make_shared<CancelableWinHttp>();
+    updateCancelCtrl_ = cancelCtrl;
+    updateCheckBusy_ = true;
+    updateStatusText_ = L"Checking GitHub for updates...";
+    if (hwnd_ != nullptr && ::IsWindow(hwnd_)) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+
+    const HWND targetHwnd = hwnd_;
+    updateThread_ = std::jthread([this, cancelCtrl, manual, targetHwnd]() {
+        auto res = std::make_unique<UpdateCheckResult>(CheckGitHubForUpdates(cancelCtrl));
+        res->manual = manual;
+
+        if (cancelCtrl->cancelled.load(std::memory_order_acquire) || res->cancelled) {
+            return;
+        }
+
+        {
+            std::scoped_lock lock(pendingUpdateMutex_);
+            pendingUpdateResult_ = std::move(res);
+        }
+
+        if (targetHwnd != nullptr && ::IsWindow(targetHwnd)) {
+            ::PostMessageW(targetHwnd, kMsgUpdateCheckComplete, 0, 0);
+        }
+    });
+}
+
+void WaveformWindow::CancelActiveUpdateCheck() {
+    if (updateCancelCtrl_) {
+        updateCancelCtrl_->Cancel();
+    }
+    if (updateThread_.joinable()) {
+        updateThread_.join();
+    }
+    updateCancelCtrl_.reset();
+    updateCheckBusy_ = false;
+    std::scoped_lock lock(pendingUpdateMutex_);
+    pendingUpdateResult_.reset();
+}
+
+void WaveformWindow::ApplyPendingUpdateResult() {
+    std::unique_ptr<UpdateCheckResult> res;
+    {
+        std::scoped_lock lock(pendingUpdateMutex_);
+        res = std::move(pendingUpdateResult_);
+    }
+    if (updateThread_.joinable()) {
+        updateThread_.join();
+    }
+    updateCancelCtrl_.reset();
+    updateCheckBusy_ = false;
+
+    if (!res || res->cancelled) {
+        return;
+    }
+
+    if (res->ok) {
+        settings_.lastUpdateCheckUnix = CurrentUnixTimeSeconds();
+        settings_.latestKnownVersion = res->latestVersion;
+        settings_.latestDownloadUrl = res->downloadUrl;
+        settings_.Save();
+
+        updateAvailable_ = res->updateAvailable;
+        updateLatestVersion_ = res->latestVersion;
+        updateDownloadUrl_ = res->downloadUrl.empty()
+            ? std::wstring(kGitHubReleasesUrl)
+            : res->downloadUrl;
+        updateStatusText_ = res->statusMessage;
+    } else {
+        updateStatusText_ = res->statusMessage.empty()
+            ? L"Could not reach GitHub (offline?)"
+            : res->statusMessage;
+    }
+
+    if (res->manual) {
+        ShowToast(updateStatusText_, !res->ok);
+    }
+    if (hwnd_ != nullptr && ::IsWindow(hwnd_)) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void WaveformWindow::OpenUrlInBrowser(std::wstring_view url) const {
+    if (!url.starts_with(L"https://")) {
+        return;
+    }
+    const std::wstring urlStr(url);
+    ::ShellExecuteW(hwnd_, L"open", urlStr.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 }
 
 } // namespace viewer

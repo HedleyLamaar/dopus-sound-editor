@@ -1,5 +1,6 @@
 #include "ableton_core/als_parser.h"
 #include "ableton_core/audio_buffer.h"
+#include "viewer/app_info.h"
 #include "viewer/waveform_window.h"
 
 #include <windows.h>
@@ -27,14 +28,14 @@ constexpr GUID kPluginGuid = {
     {0x9b, 0x18, 0xc4, 0xf2, 0xa7, 0xd5, 0xe8, 0x31}
 };
 
-constexpr DWORD kPluginVersionHigh = 0x00000009; // 0.9
-constexpr DWORD kPluginVersionLow  = 0x00010000; // .1.0
+constexpr DWORD kPluginVersionHigh = viewer::kAppVersionHigh;
+constexpr DWORD kPluginVersionLow  = viewer::kAppVersionLow;
 
 constexpr std::wstring_view kHandledExtensions = L".wav;.wave;.flac;.aiff;.aif;.aifc;.mp3;.ogg;.als";
-constexpr std::wstring_view kPluginName        = L"Ableton Waveform Viewer";
-constexpr std::wstring_view kPluginDescription = L"Direct2D audio waveform, quick DSP, format converter, drag-to-Ableton, WASAPI audition & .als Project X-Ray viewer.";
-constexpr std::wstring_view kPluginCopyright   = L"DOpus Ableton Suite";
-constexpr std::wstring_view kPluginUrl         = L"";
+constexpr std::wstring_view kPluginName        = viewer::kAppName;
+constexpr std::wstring_view kPluginDescription = L"Direct2D audio waveform, quick DSP, format converter, drag-to-Ableton, WASAPI audition & .als Project X-Ray viewer (Windows x64).";
+constexpr std::wstring_view kPluginCopyright   = viewer::kAuthorName;
+constexpr std::wstring_view kPluginUrl         = viewer::kGitHubRepoUrl;
 
 #ifdef DVPMajorType_Sound
 constexpr UINT kPluginMajorType = DVPMajorType_Sound;
