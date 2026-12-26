@@ -2677,21 +2677,21 @@ WaveformWindow::LayoutMetrics WaveformWindow::ComputeLayout() const {
     if (m.compactInfoMode) {
         constexpr float kBadgeW = 54.0f;
         constexpr float kBadgeH = 19.0f;
-        const float badgeLeft = m.canvasRect.left + 6.0f;
+        const float badgeRight = m.canvasRect.right - 6.0f;
         const float badgeBottom = m.canvasRect.bottom - 6.0f;
         const float badgeTop = std::max(m.canvasRect.top + 4.0f, badgeBottom - kBadgeH);
         m.infoBadgeRect = D2D1::RectF(
-            badgeLeft,
+            std::max(m.canvasRect.left + 4.0f, badgeRight - kBadgeW),
             badgeTop,
-            std::min(m.canvasRect.right - 4.0f, badgeLeft + kBadgeW),
+            badgeRight,
             badgeBottom);
 
         constexpr float kSizeBtnW = 24.0f;
-        const float decLeft = m.infoBadgeRect.right + 4.0f;
-        if (infoPopupOpen_ && decLeft + kSizeBtnW * 2.0f + 3.0f <= m.canvasRect.right - 4.0f) {
-            m.infoFontDecRect = D2D1::RectF(decLeft, badgeTop, decLeft + kSizeBtnW, badgeBottom);
-            const float incLeft = m.infoFontDecRect.right + 3.0f;
-            m.infoFontIncRect = D2D1::RectF(incLeft, badgeTop, incLeft + kSizeBtnW, badgeBottom);
+        const float incRight = m.infoBadgeRect.left - 4.0f;
+        if (infoPopupOpen_ && incRight - (kSizeBtnW * 2.0f + 3.0f) >= m.canvasRect.left + 4.0f) {
+            m.infoFontIncRect = D2D1::RectF(incRight - kSizeBtnW, badgeTop, incRight, badgeBottom);
+            const float decRight = m.infoFontIncRect.left - 3.0f;
+            m.infoFontDecRect = D2D1::RectF(decRight - kSizeBtnW, badgeTop, decRight, badgeBottom);
         }
 
         m.buttons.push_back(ToolbarButton{
@@ -3352,7 +3352,7 @@ void WaveformWindow::DrawInfoBadgeAndPopup(const LayoutMetrics& layout) {
 
     const bool hovered = (hoveredButton_ == ButtonId::InfoBadge);
 
-    // Floating INFO pill at bottom-left of waveform canvas (defaults open, click to collapse/expand)
+    // Floating INFO pill at bottom-right of waveform canvas (defaults open, click to collapse/expand)
     const D2D1_ROUNDED_RECT pillRr = D2D1::RoundedRect(layout.infoBadgeRect, 4.0f, 4.0f);
     D2D1_COLOR_F pillBg = theme_.toolbarBg;
     pillBg.a = 0.94f;
@@ -3459,13 +3459,13 @@ void WaveformWindow::DrawInfoBadgeAndPopup(const LayoutMetrics& layout) {
         }
     }
     const float estW = static_cast<float>(maxChars) * (fontDip * 0.62f) + kPadX * 2.0f + 8.0f;
-    const float maxCardW = std::max(140.0f, layout.clientRect.right - 12.0f);
+    const float maxCardW = std::max(140.0f, (layout.canvasRect.right - layout.canvasRect.left) - 12.0f);
     const float cardW = std::min(maxCardW, std::max(220.0f, estW));
     const float cardH = kPadY * 2.0f + static_cast<float>(std::size(rows)) * rowH;
 
-    // Anchor bottom-left directly above the INFO pill, extending rightward
-    const float left = std::max(6.0f, layout.infoBadgeRect.left);
-    const float right = std::min(layout.clientRect.right - 6.0f, left + cardW);
+    // Anchor bottom-right directly above the INFO pill, extending leftward within the waveform box
+    const float right = layout.infoBadgeRect.right;
+    const float left = std::max(layout.canvasRect.left + 6.0f, right - cardW);
     const float bottom = std::max(kPadY * 2.0f + rowH, layout.infoBadgeRect.top - 5.0f);
     const float top = std::max(6.0f, bottom - cardH);
 
