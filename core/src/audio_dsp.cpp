@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstring>
 #include <format>
 #include <limits>
 #include <memory>
@@ -37,6 +38,21 @@ std::wstring Utf8ToWide(const char* utf8) {
     }
     std::wstring result(static_cast<size_t>(len - 1), L'\0');
     ::MultiByteToWideChar(CP_UTF8, 0, utf8, -1, result.data(), len);
+    return result;
+}
+
+std::string WideToUtf8(std::wstring_view w) {
+    if (w.empty()) {
+        return {};
+    }
+    const int len = ::WideCharToMultiByte(
+        CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+    if (len <= 0) {
+        return {};
+    }
+    std::string result(static_cast<size_t>(len), '\0');
+    ::WideCharToMultiByte(
+        CP_UTF8, 0, w.data(), static_cast<int>(w.size()), result.data(), len, nullptr, nullptr);
     return result;
 }
 
@@ -106,7 +122,10 @@ std::shared_ptr<AudioBuffer> FinalizeBuffer(
     out->sampleRate = templateBuf.sampleRate;
     out->channels = channels;
     out->frameCount = frameCount;
+    out->fileSizeBytes = templateBuf.fileSizeBytes;
     out->samples = std::move(samples);
+    out->markers = templateBuf.markers;
+    out->markersFromFile = templateBuf.markersFromFile;
 
     float peak = 0.0f;
     for (float s : out->samples) {
@@ -258,6 +277,12 @@ DspResult DspTrimToSelection(
 
     std::vector<float> trimmed(buf.samples.begin() + startIdx, buf.samples.begin() + endIdx);
     auto out = FinalizeBuffer(buf, std::move(trimmed), buf.channels, newFrames);
+    out->markers.clear();
+    for (const auto& m : buf.markers) {
+        if (m.frame >= startFrame && m.frame < endFrame) {
+            out->markers.push_back(AudioMarker{m.frame - startFrame, m.label});
+        }
+    }
     return {std::move(out), std::format(L"Trimmed to {:.2f}s", static_cast<double>(newFrames) / buf.sampleRate)};
 }
 
@@ -436,6 +461,15 @@ DspResult DspReverse(
     }
 
     auto out = FinalizeBuffer(buf, std::move(outSamples), buf.channels, buf.frameCount);
+    for (auto& m : out->markers) {
+        if (m.frame >= startFrame && m.frame < endFrame) {
+            m.frame = (endFrame - 1) - (m.frame - startFrame);
+        }
+    }
+    std::sort(out->markers.begin(), out->markers.end(),
+        [](const AudioMarker& a, const AudioMarker& b) noexcept {
+            return a.frame < b.frame;
+        });
     return {std::move(out), L"Reversed audio"};
 }
 
@@ -494,6 +528,44 @@ bool SaveAudioWavAtomic(
         if (!sndFile) {
             outError = L"Failed to create WAV file: " + Utf8ToWide(::sf_strerror(nullptr));
             return false;
+        }
+
+        // Write RIFF 'cue ' + LIST/adtl/labl chunks for any markers inside [startFrame, endFrame).
+        if (!buf.markers.empty()) {
+            SF_CUES cues{};
+            uint32_t outCount = 0;
+            for (const auto& m : buf.markers) {
+                if (outCount >= 100u) {
+                    break;
+                }
+                if (m.frame < startFrame || m.frame >= endFrame) {
+                    continue;
+                }
+                const uint64_t relFrame = m.frame - startFrame;
+                if (relFrame > std::numeric_limits<uint32_t>::max()) {
+                    continue;
+                }
+                SF_CUE_POINT& pt = cues.cue_points[outCount];
+                pt.indx = static_cast<int32_t>(outCount + 1u);
+                pt.position = static_cast<uint32_t>(relFrame);
+                pt.fcc_chunk = 0x61746164; // 'data'
+                pt.chunk_start = 0;
+                pt.block_start = 0;
+                pt.sample_offset = static_cast<uint32_t>(relFrame);
+
+                const std::string utf8Label = WideToUtf8(m.label);
+                const size_t copyLen = std::min<size_t>(utf8Label.size(), sizeof(pt.name) - 1);
+                if (copyLen > 0) {
+                    std::memcpy(pt.name, utf8Label.data(), copyLen);
+                }
+                pt.name[copyLen] = '\0';
+                ++outCount;
+            }
+
+            if (outCount > 0) {
+                cues.cue_count = outCount;
+                ::sf_command(sndFile.get(), SFC_SET_CUE, &cues, sizeof(cues));
+            }
         }
 
         const sf_count_t written = ::sf_writef_float(sndFile.get(), dataPtr, static_cast<sf_count_t>(writeFrames));

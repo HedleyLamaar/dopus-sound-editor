@@ -35,6 +35,7 @@ struct ViewerTheme {
     D2D1_COLOR_F buttonDisabled{};
     D2D1_COLOR_F clipWarning{};
     D2D1_COLOR_F successText{};
+    D2D1_COLOR_F marker{};
 };
 
 inline D2D1_COLOR_F RgbHex(uint32_t rgb, float alpha = 1.0f) noexcept {
@@ -71,7 +72,8 @@ inline ViewerTheme MakeDarkTheme() noexcept {
         .buttonActive = RgbHex(0xFF764D),
         .buttonDisabled = RgbHex(0x27272B),
         .clipWarning = RgbHex(0xF14C4C),
-        .successText = RgbHex(0x6BD968)
+        .successText = RgbHex(0x6BD968),
+        .marker = RgbHex(0xE6C245)
     };
 }
 
@@ -102,7 +104,8 @@ inline ViewerTheme MakeLightTheme() noexcept {
         .buttonActive = RgbHex(0xE04F26),
         .buttonDisabled = RgbHex(0xE8E8EE),
         .clipWarning = RgbHex(0xD1242F),
-        .successText = RgbHex(0x1F7A2E)
+        .successText = RgbHex(0x1F7A2E),
+        .marker = RgbHex(0xB88200)
     };
 }
 

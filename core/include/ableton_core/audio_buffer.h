@@ -42,6 +42,11 @@ struct WaveformPyramid {
         uint64_t endFrame) const noexcept;
 };
 
+struct AudioMarker {
+    uint64_t frame = 0;
+    std::wstring label;
+};
+
 struct AudioBuffer {
     std::wstring filePath;
     std::wstring fileName;
@@ -50,6 +55,7 @@ struct AudioBuffer {
     uint32_t sampleRate = 0;
     uint32_t channels = 0;
     uint64_t frameCount = 0;
+    uint64_t fileSizeBytes = 0;
 
     float peakLinear = 0.0f;
     float peakDbfs = -144.0f;
@@ -58,6 +64,10 @@ struct AudioBuffer {
     // Interleaved float32 PCM: frameCount * channels elements.
     std::vector<float> samples;
     WaveformPyramid pyramid;
+
+    // Cue / marker points (loaded from WAV RIFF cue/labl chunks or SQLite cache).
+    std::vector<AudioMarker> markers;
+    bool markersFromFile = false;
 };
 
 struct AudioLoadResult {
@@ -70,6 +80,9 @@ struct AudioLoadResult {
 
 // Returns true if path has a supported audio extension (.wav, .flac, .aiff, .aif, .mp3).
 [[nodiscard]] bool IsSupportedAudioExtension(std::wstring_view path) noexcept;
+
+// Returns true if path has a WAV extension (.wav or .wave).
+[[nodiscard]] bool IsWavExtension(std::wstring_view path) noexcept;
 
 // Reads the entire audio file into memory with FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
 // immediately closes the Win32 file handle (zero disk lock), and decodes via libsndfile virtual I/O.

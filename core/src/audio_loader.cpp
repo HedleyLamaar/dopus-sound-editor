@@ -374,6 +374,21 @@ bool IsSupportedAudioExtension(std::wstring_view path) noexcept {
            ext == L".mp3";
 }
 
+bool IsWavExtension(std::wstring_view path) noexcept {
+    const size_t dot = path.find_last_of(L'.');
+    if (dot == std::wstring_view::npos) {
+        return false;
+    }
+
+    std::wstring ext;
+    ext.reserve(path.size() - dot);
+    for (wchar_t ch : path.substr(dot)) {
+        ext.push_back(static_cast<wchar_t>(std::towlower(ch)));
+    }
+
+    return ext == L".wav" || ext == L".wave";
+}
+
 AudioLoadResult LoadAudioFileNoLock(
     std::wstring_view path,
     const std::atomic<bool>* cancelFlag,
@@ -521,9 +536,48 @@ AudioLoadResult LoadAudioFileNoLock(
     }
 
     buffer->frameCount = framesDecoded;
+    buffer->fileSizeBytes = static_cast<uint64_t>(rawBytes.size());
     buffer->peakLinear = peak;
     buffer->peakDbfs = (peak > 1e-7f) ? (20.0f * std::log10(peak)) : -144.0f;
     buffer->durationSeconds = static_cast<double>(framesDecoded) / static_cast<double>(buffer->sampleRate);
+
+    // Extract embedded cue/marker chunks (RIFF 'cue ' + LIST/adtl/labl on WAV/AIFF) if present.
+    {
+        uint32_t cueCount = 0;
+        if (::sf_command(sndFile.get(), SFC_GET_CUE_COUNT, &cueCount, sizeof(cueCount)) == SF_TRUE && cueCount > 0) {
+            SF_CUES cues{};
+            if (::sf_command(sndFile.get(), SFC_GET_CUE, &cues, sizeof(cues)) == SF_TRUE) {
+                const uint32_t safeCount = std::min<uint32_t>(cues.cue_count, 100u);
+                buffer->markers.reserve(safeCount);
+                for (uint32_t i = 0; i < safeCount; ++i) {
+                    const SF_CUE_POINT& pt = cues.cue_points[i];
+                    uint64_t rawFrame = static_cast<uint64_t>(pt.sample_offset);
+                    if (rawFrame == 0 && pt.position > 0) {
+                        rawFrame = static_cast<uint64_t>(pt.position);
+                    }
+                    const uint64_t clampedFrame = std::min<uint64_t>(rawFrame, framesDecoded - 1);
+
+                    char nameBuf[sizeof(pt.name) + 1]{};
+                    std::memcpy(nameBuf, pt.name, sizeof(pt.name));
+                    nameBuf[sizeof(pt.name)] = '\0';
+
+                    AudioMarker m;
+                    m.frame = clampedFrame;
+                    m.label = Utf8ToWide(nameBuf);
+                    if (m.label.empty()) {
+                        m.label = L"M" + std::to_wstring(i + 1);
+                    }
+                    buffer->markers.push_back(std::move(m));
+                }
+
+                std::sort(buffer->markers.begin(), buffer->markers.end(),
+                    [](const AudioMarker& a, const AudioMarker& b) noexcept {
+                        return a.frame < b.frame;
+                    });
+                buffer->markersFromFile = !buffer->markers.empty();
+            }
+        }
+    }
 
     if (IsCancelled(cancelFlag)) {
         result.cancelled = true;

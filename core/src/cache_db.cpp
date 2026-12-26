@@ -169,6 +169,14 @@ bool MetadataCacheDb::EnsureSchema() {
         "  missing_count INTEGER NOT NULL DEFAULT 0,"
         "  summary_text  TEXT NOT NULL DEFAULT '',"
         "  updated_at    INTEGER NOT NULL DEFAULT (strftime('%s','now'))"
+        ");"
+        "CREATE TABLE IF NOT EXISTS file_markers ("
+        "  path_key   TEXT NOT NULL,"
+        "  idx        INTEGER NOT NULL,"
+        "  frame      INTEGER NOT NULL,"
+        "  label      TEXT NOT NULL DEFAULT '',"
+        "  updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),"
+        "  PRIMARY KEY (path_key, idx)"
         ");";
 
     return ::sqlite3_exec(db_, kSchemaSql, nullptr, nullptr, nullptr) == SQLITE_OK;
@@ -342,6 +350,99 @@ bool MetadataCacheDb::UpsertAls(const CachedAlsRow& row) {
     ::sqlite3_bind_text(stmt.get(), 10, sText.c_str(), static_cast<int>(sText.size()), SQLITE_TRANSIENT);
 
     return ::sqlite3_step(stmt.get()) == SQLITE_DONE;
+}
+
+std::vector<AudioMarker> MetadataCacheDb::LoadMarkers(std::wstring_view filePath) const {
+    std::vector<AudioMarker> result;
+    if (db_ == nullptr || filePath.empty()) {
+        return result;
+    }
+
+    constexpr const char* kSql =
+        "SELECT frame, label FROM file_markers WHERE path_key = ?1 ORDER BY frame ASC, idx ASC;";
+
+    sqlite3_stmt* rawStmt = nullptr;
+    if (::sqlite3_prepare_v2(db_, kSql, -1, &rawStmt, nullptr) != SQLITE_OK) {
+        return result;
+    }
+    UniqueStmt stmt(rawStmt);
+
+    const std::string key = NormalizePathKey(filePath);
+    ::sqlite3_bind_text(stmt.get(), 1, key.c_str(), static_cast<int>(key.size()), SQLITE_TRANSIENT);
+
+    while (::sqlite3_step(stmt.get()) == SQLITE_ROW) {
+        const sqlite3_int64 rawFrame = ::sqlite3_column_int64(stmt.get(), 0);
+        if (rawFrame < 0) {
+            continue;
+        }
+        AudioMarker m;
+        m.frame = static_cast<uint64_t>(rawFrame);
+        m.label = Utf8ToWide(::sqlite3_column_text(stmt.get(), 1), ::sqlite3_column_bytes(stmt.get(), 1));
+        if (m.label.empty()) {
+            m.label = L"M" + std::to_wstring(result.size() + 1);
+        }
+        result.push_back(std::move(m));
+    }
+    return result;
+}
+
+bool MetadataCacheDb::ReplaceMarkers(
+    std::wstring_view filePath,
+    const std::vector<AudioMarker>& markers) {
+    if (db_ == nullptr || filePath.empty()) {
+        return false;
+    }
+
+    if (::sqlite3_exec(db_, "BEGIN IMMEDIATE;", nullptr, nullptr, nullptr) != SQLITE_OK) {
+        return false;
+    }
+
+    const std::string key = NormalizePathKey(filePath);
+    bool ok = true;
+
+    {
+        constexpr const char* kDelSql = "DELETE FROM file_markers WHERE path_key = ?1;";
+        sqlite3_stmt* rawDel = nullptr;
+        if (::sqlite3_prepare_v2(db_, kDelSql, -1, &rawDel, nullptr) != SQLITE_OK) {
+            ok = false;
+        } else {
+            UniqueStmt delStmt(rawDel);
+            ::sqlite3_bind_text(delStmt.get(), 1, key.c_str(), static_cast<int>(key.size()), SQLITE_TRANSIENT);
+            ok = (::sqlite3_step(delStmt.get()) == SQLITE_DONE);
+        }
+    }
+
+    if (ok && !markers.empty()) {
+        constexpr const char* kInsSql =
+            "INSERT INTO file_markers(path_key, idx, frame, label, updated_at) "
+            "VALUES (?1, ?2, ?3, ?4, strftime('%s','now'));";
+        sqlite3_stmt* rawIns = nullptr;
+        if (::sqlite3_prepare_v2(db_, kInsSql, -1, &rawIns, nullptr) != SQLITE_OK) {
+            ok = false;
+        } else {
+            UniqueStmt insStmt(rawIns);
+            for (size_t i = 0; i < markers.size(); ++i) {
+                ::sqlite3_reset(insStmt.get());
+                ::sqlite3_clear_bindings(insStmt.get());
+                const std::string utf8Label = WideToUtf8(markers[i].label);
+                ::sqlite3_bind_text(insStmt.get(), 1, key.c_str(), static_cast<int>(key.size()), SQLITE_TRANSIENT);
+                ::sqlite3_bind_int(insStmt.get(), 2, static_cast<int>(i));
+                ::sqlite3_bind_int64(insStmt.get(), 3, static_cast<sqlite3_int64>(markers[i].frame));
+                ::sqlite3_bind_text(insStmt.get(), 4, utf8Label.c_str(), static_cast<int>(utf8Label.size()), SQLITE_TRANSIENT);
+                if (::sqlite3_step(insStmt.get()) != SQLITE_DONE) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+    }
+
+    if (ok) {
+        ok = (::sqlite3_exec(db_, "COMMIT;", nullptr, nullptr, nullptr) == SQLITE_OK);
+    } else {
+        ::sqlite3_exec(db_, "ROLLBACK;", nullptr, nullptr, nullptr);
+    }
+    return ok;
 }
 
 } // namespace ableton_core

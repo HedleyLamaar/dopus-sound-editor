@@ -1,11 +1,13 @@
 #pragma once
 
 #include "ableton_core/audio_analysis.h"
+#include "ableton_core/audio_buffer.h"
 
 #include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 struct sqlite3;
 
@@ -57,6 +59,10 @@ public:
         uint64_t sizeBytes) const;
 
     bool UpsertAls(const CachedAlsRow& row);
+
+    // Waveform marker cache (persists markers for non-WAV formats or unsaved WAV edits)
+    [[nodiscard]] std::vector<AudioMarker> LoadMarkers(std::wstring_view filePath) const;
+    bool ReplaceMarkers(std::wstring_view filePath, const std::vector<AudioMarker>& markers);
 
 private:
     bool EnsureSchema();

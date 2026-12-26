@@ -92,9 +92,12 @@ private:
         DspMono,
         DspReverse,
         DspMicroFade,
+        MarkerAdd,
+        MarkerDel,
         Undo,
         Save,
-        Settings
+        Settings,
+        InfoBadge
     };
 
     enum class SettingsItem {
@@ -111,6 +114,7 @@ private:
         Selecting,
         DraggingSelStart,
         DraggingSelEnd,
+        DraggingMarker,
         PendingDragToLive,
         Panning
     };
@@ -141,6 +145,8 @@ private:
         D2D1_RECT_F toastTextRect{};
         D2D1_RECT_F rulerRect{};
         D2D1_RECT_F canvasRect{};
+        D2D1_RECT_F infoBadgeRect{};
+        bool compactInfoMode = false;
         std::vector<ToolbarButton> buttons;
     };
 
@@ -158,6 +164,8 @@ private:
     [[nodiscard]] ButtonId HitTestButton(float dipX, float dipY, const LayoutMetrics& layout) const noexcept;
     [[nodiscard]] D2D1_RECT_F ComputeSettingsPopoverRect(const LayoutMetrics& layout) const noexcept;
     [[nodiscard]] SettingsItem HitTestSettingsItem(float dipX, float dipY, const D2D1_RECT_F& popoverRect) const noexcept;
+    [[nodiscard]] D2D1_RECT_F ComputeMarkerFlagRect(size_t markerIdx, const LayoutMetrics& layout) const noexcept;
+    [[nodiscard]] int HitTestMarker(float dipX, float dipY, const LayoutMetrics& layout) const noexcept;
     [[nodiscard]] std::wstring GetTooltipTextForButton(ButtonId id) const;
     [[nodiscard]] bool IsNearSelectionEdge(float dipX, const D2D1_RECT_F& canvas, bool& outIsStart) const noexcept;
     [[nodiscard]] float PxToDip(int px) const noexcept { return static_cast<float>(px) * 96.0f / dpi_; }
@@ -172,6 +180,15 @@ private:
     void PanByDipDelta(float dipDeltaX) noexcept;
     [[nodiscard]] uint64_t DipXToFrame(float dipX, const D2D1_RECT_F& canvas) const noexcept;
     [[nodiscard]] float FrameToDipX(uint64_t frame, const D2D1_RECT_F& canvas) const noexcept;
+
+    // Markers (WAV RIFF cue/labl + SQLite cache fallback)
+    void LoadCachedMarkersIfNeeded();
+    void PersistMarkersToCache();
+    void PushUndoSnapshot();
+    void AddMarkerAtFrame(uint64_t frame);
+    void DeleteSelectedMarker();
+    void DeleteMarkerAtIndex(size_t idx);
+    void MoveMarker(size_t idx, uint64_t newFrame, bool applySnap);
 
     // DSP, Undo, Save, and OLE Drag-and-Drop
     void ExecuteButtonAction(ButtonId id, bool shiftHeld);
@@ -191,6 +208,8 @@ private:
     void DrawButton(const ToolbarButton& btn);
     void DrawRuler(const LayoutMetrics& layout);
     void DrawWaveform(const LayoutMetrics& layout);
+    void DrawMarkers(const LayoutMetrics& layout);
+    void DrawInfoBadgeAndPopup(const LayoutMetrics& layout);
     void DrawCenterMessage(const D2D1_RECT_F& rect, std::wstring_view text, bool isError);
     void DrawAlsXRayView();
     void DrawTooltipOverlay(const LayoutMetrics& layout);
@@ -252,9 +271,16 @@ private:
     uint64_t selStartFrame_ = 0;
     uint64_t selEndFrame_ = 0;
 
-    // Pointer, tooltip & settings popover state
+    // Marker interaction state
+    int selectedMarkerIdx_ = -1;
+    int hoveredMarkerIdx_ = -1;
+    int draggingMarkerIdx_ = -1;
+    bool markerDragDirty_ = false;
+
+    // Pointer, tooltip, info popup & settings popover state
     ViewerSettings settings_{};
     bool settingsOpen_ = false;
+    bool infoPopupOpen_ = false;
     SettingsItem hoveredSettingsItem_ = SettingsItem::None;
     bool tooltipVisible_ = false;
     ButtonId tooltipButton_ = ButtonId::None;
