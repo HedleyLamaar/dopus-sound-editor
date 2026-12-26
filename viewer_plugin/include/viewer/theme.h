@@ -133,4 +133,29 @@ inline ViewerTheme DetectSystemTheme() noexcept {
     return IsSystemDarkModeEnabled() ? MakeDarkTheme() : MakeLightTheme();
 }
 
+inline void ApplyCustomWaveformColors(
+    ViewerTheme& theme,
+    uint32_t primaryRgb,
+    uint32_t secondaryRgb) noexcept {
+    if (primaryRgb != 0) {
+        theme.wavePeak = RgbHex(primaryRgb, theme.isDark ? 0.88f : 0.80f);
+    }
+    if (secondaryRgb != 0) {
+        theme.waveRms = RgbHex(secondaryRgb, 0.95f);
+    }
+}
+
+// themeMode: 0 = Auto (follow system/DOpus), 1 = Dark, 2 = Light
+inline ViewerTheme ResolveTheme(
+    int themeMode,
+    bool hostDarkHint,
+    uint32_t primaryRgb,
+    uint32_t secondaryRgb) noexcept {
+    ViewerTheme t = (themeMode == 1)
+        ? MakeDarkTheme()
+        : (themeMode == 2 ? MakeLightTheme() : (hostDarkHint ? MakeDarkTheme() : MakeLightTheme()));
+    ApplyCustomWaveformColors(t, primaryRgb, secondaryRgb);
+    return t;
+}
+
 } // namespace viewer

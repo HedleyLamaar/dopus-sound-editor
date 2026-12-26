@@ -193,11 +193,27 @@ void WasapiPlayer::SetPlayRegion(uint64_t startFrame, uint64_t endFrame) noexcep
 }
 
 void WasapiPlayer::SetGain(float linearGain) noexcept {
-    gain_.store(std::clamp(linearGain, 0.0f, 2.0f), std::memory_order_release);
+    gain_.store(std::clamp(linearGain, 0.0f, 4.0f), std::memory_order_release);
 }
 
 float WasapiPlayer::GetGain() const noexcept {
     return gain_.load(std::memory_order_acquire);
+}
+
+void WasapiPlayer::SetPitchSemitones(float semitones) noexcept {
+    pitchSemitones_.store(std::clamp(semitones, -12.0f, 12.0f), std::memory_order_release);
+}
+
+float WasapiPlayer::GetPitchSemitones() const noexcept {
+    return pitchSemitones_.load(std::memory_order_acquire);
+}
+
+bool WasapiPlayer::HasOutputClipped() const noexcept {
+    return outputClipped_.load(std::memory_order_acquire);
+}
+
+void WasapiPlayer::ClearClipHold() noexcept {
+    outputClipped_.store(false, std::memory_order_release);
 }
 
 bool WasapiPlayer::IsPlaying() const noexcept {
@@ -414,6 +430,10 @@ void WasapiPlayer::AudioThreadMain(
             : buffer->frameCount;
         const bool loop = loopEnabled_.load(std::memory_order_acquire);
         const float linearGain = gain_.load(std::memory_order_acquire);
+        const float semitones = pitchSemitones_.load(std::memory_order_acquire);
+        const double pitchRatio = (semitones == 0.0f) ? 1.0 : std::pow(2.0, static_cast<double>(semitones) / 12.0);
+        const double stepFrames = srcStepPerOutFrame * pitchRatio;
+        bool blockClipped = false;
 
         for (UINT32 f = 0; f < framesToWrite; ++f) {
             if (srcFramePos >= static_cast<double>(rEnd)) {
@@ -443,6 +463,10 @@ void WasapiPlayer::AudioThreadMain(
             left *= env;
             right *= env;
 
+            if (std::fabs(left) >= 0.999f || std::fabs(right) >= 0.999f) {
+                blockClipped = true;
+            }
+
             float* dst = outFloat + static_cast<size_t>(f) * outChannels;
             if (outChannels == 1) {
                 dst[0] = 0.5f * (left + right);
@@ -454,7 +478,11 @@ void WasapiPlayer::AudioThreadMain(
                 }
             }
 
-            srcFramePos += srcStepPerOutFrame;
+            srcFramePos += stepFrames;
+        }
+
+        if (blockClipped) {
+            outputClipped_.store(true, std::memory_order_release);
         }
 
         const uint64_t clampedCursor = std::min<uint64_t>(

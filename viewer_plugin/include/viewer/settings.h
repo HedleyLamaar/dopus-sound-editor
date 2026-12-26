@@ -5,6 +5,7 @@
 #include <shlobj.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <format>
 #include <string>
 
@@ -12,9 +13,20 @@ namespace viewer {
 
 struct ViewerSettings {
     bool showTooltips = true;
+    bool showShortcutHints = true;
     bool snapZeroCrossing = true;
     bool microFadesOnDrag = true;
-    float normalizeTargetDbfs = -0.1f; // -0.1f or -3.0f
+    bool loudnessMatchEnabled = false;
+    float normalizeTargetDbfs = -0.1f;      // -0.1f, -1.0f, or -3.0f
+    float stripSilenceThresholdDbfs = -48.0f; // -60, -48, -36, -24
+    float stripSilencePadMs = 5.0f;         // 0, 5, 10, 20
+    float defaultFadeMs = 3.0f;             // 1, 3, 5, 10
+    int themeMode = 0;                      // 0 = Auto, 1 = Dark, 2 = Light
+    int specDisplayMode = 0;                // 0 = Waveform, 1 = Overlay, 2 = Spectrogram
+
+    // 0 = use theme default; otherwise 0x00RRGGBB
+    uint32_t wavePrimaryRgb = 0;
+    uint32_t waveSecondaryRgb = 0;
 
     [[nodiscard]] static std::wstring GetSettingsFilePath() {
         PWSTR localAppData = nullptr;
@@ -46,15 +58,34 @@ struct ViewerSettings {
             return;
         }
         showTooltips = ::GetPrivateProfileIntW(L"Viewer", L"ShowTooltips", 1, path.c_str()) != 0;
+        showShortcutHints = ::GetPrivateProfileIntW(L"Viewer", L"ShowShortcutHints", 1, path.c_str()) != 0;
         snapZeroCrossing = ::GetPrivateProfileIntW(L"Viewer", L"SnapZeroCrossing", 1, path.c_str()) != 0;
         microFadesOnDrag = ::GetPrivateProfileIntW(L"Viewer", L"MicroFadesOnDrag", 1, path.c_str()) != 0;
+        loudnessMatchEnabled = ::GetPrivateProfileIntW(L"Viewer", L"LoudnessMatchEnabled", 0, path.c_str()) != 0;
+
         const int normTenths = static_cast<int>(
             ::GetPrivateProfileIntW(L"Viewer", L"NormalizeTargetTenthsDb", static_cast<UINT>(-1), path.c_str()));
-        if (normTenths <= -30) {
-            normalizeTargetDbfs = -3.0f;
-        } else {
-            normalizeTargetDbfs = -0.1f;
-        }
+        normalizeTargetDbfs = std::clamp(static_cast<float>(normTenths) / 10.0f, -12.0f, 0.0f);
+
+        const int stripDb = static_cast<int>(
+            ::GetPrivateProfileIntW(L"Viewer", L"StripSilenceThresholdDb", static_cast<UINT>(-48), path.c_str()));
+        stripSilenceThresholdDbfs = std::clamp(static_cast<float>(stripDb), -72.0f, -12.0f);
+
+        const int stripPad = static_cast<int>(
+            ::GetPrivateProfileIntW(L"Viewer", L"StripSilencePadMs", 5, path.c_str()));
+        stripSilencePadMs = std::clamp(static_cast<float>(stripPad), 0.0f, 50.0f);
+
+        const int fadeTenths = static_cast<int>(
+            ::GetPrivateProfileIntW(L"Viewer", L"DefaultFadeTenthsMs", 30, path.c_str()));
+        defaultFadeMs = std::clamp(static_cast<float>(fadeTenths) / 10.0f, 0.5f, 25.0f);
+
+        themeMode = std::clamp(
+            static_cast<int>(::GetPrivateProfileIntW(L"Viewer", L"ThemeMode", 0, path.c_str())), 0, 2);
+        specDisplayMode = std::clamp(
+            static_cast<int>(::GetPrivateProfileIntW(L"Viewer", L"SpecDisplayMode", 0, path.c_str())), 0, 2);
+
+        wavePrimaryRgb = ::GetPrivateProfileIntW(L"Viewer", L"WavePrimaryRgb", 0, path.c_str()) & 0x00FFFFFFu;
+        waveSecondaryRgb = ::GetPrivateProfileIntW(L"Viewer", L"WaveSecondaryRgb", 0, path.c_str()) & 0x00FFFFFFu;
     }
 
     void Save() const noexcept {
@@ -62,11 +93,28 @@ struct ViewerSettings {
         if (path.empty()) {
             return;
         }
-        ::WritePrivateProfileStringW(L"Viewer", L"ShowTooltips", showTooltips ? L"1" : L"0", path.c_str());
-        ::WritePrivateProfileStringW(L"Viewer", L"SnapZeroCrossing", snapZeroCrossing ? L"1" : L"0", path.c_str());
-        ::WritePrivateProfileStringW(L"Viewer", L"MicroFadesOnDrag", microFadesOnDrag ? L"1" : L"0", path.c_str());
-        const std::wstring normStr = (normalizeTargetDbfs <= -2.0f) ? L"-30" : L"-1";
-        ::WritePrivateProfileStringW(L"Viewer", L"NormalizeTargetTenthsDb", normStr.c_str(), path.c_str());
+        auto writeInt = [&](const wchar_t* key, int val) {
+            const std::wstring s = std::to_wstring(val);
+            ::WritePrivateProfileStringW(L"Viewer", key, s.c_str(), path.c_str());
+        };
+        auto writeUint = [&](const wchar_t* key, uint32_t val) {
+            const std::wstring s = std::to_wstring(val & 0x00FFFFFFu);
+            ::WritePrivateProfileStringW(L"Viewer", key, s.c_str(), path.c_str());
+        };
+
+        writeInt(L"ShowTooltips", showTooltips ? 1 : 0);
+        writeInt(L"ShowShortcutHints", showShortcutHints ? 1 : 0);
+        writeInt(L"SnapZeroCrossing", snapZeroCrossing ? 1 : 0);
+        writeInt(L"MicroFadesOnDrag", microFadesOnDrag ? 1 : 0);
+        writeInt(L"LoudnessMatchEnabled", loudnessMatchEnabled ? 1 : 0);
+        writeInt(L"NormalizeTargetTenthsDb", static_cast<int>(normalizeTargetDbfs * 10.0f));
+        writeInt(L"StripSilenceThresholdDb", static_cast<int>(stripSilenceThresholdDbfs));
+        writeInt(L"StripSilencePadMs", static_cast<int>(stripSilencePadMs));
+        writeInt(L"DefaultFadeTenthsMs", static_cast<int>(defaultFadeMs * 10.0f));
+        writeInt(L"ThemeMode", themeMode);
+        writeInt(L"SpecDisplayMode", specDisplayMode);
+        writeUint(L"WavePrimaryRgb", wavePrimaryRgb);
+        writeUint(L"WaveSecondaryRgb", waveSecondaryRgb);
     }
 };
 

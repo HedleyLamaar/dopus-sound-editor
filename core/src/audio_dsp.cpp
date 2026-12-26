@@ -639,6 +639,96 @@ SplitStereoResult SplitStereoToDualMonoFiles(
     return res;
 }
 
+MarkerSliceExportResult ExportSlicesFromMarkers(
+    const AudioBuffer& buf,
+    bool snapZeroCrossings,
+    float fadeMs,
+    std::wstring_view targetDir) {
+    MarkerSliceExportResult res;
+    if (buf.frameCount == 0 || buf.channels == 0 || buf.markers.empty()) {
+        res.errorMessage = L"Place at least one marker before splitting at markers.";
+        return res;
+    }
+
+    std::wstring dir = targetDir.empty() ? GetParentDir(buf.filePath) : std::wstring(targetDir);
+    if (dir.empty()) {
+        res.errorMessage = L"Cannot determine destination directory.";
+        return res;
+    }
+
+    struct Boundary {
+        uint64_t frame;
+        std::wstring label;
+    };
+
+    std::vector<Boundary> bounds;
+    bounds.push_back(Boundary{0, L"start"});
+
+    auto sortedMarkers = buf.markers;
+    std::sort(sortedMarkers.begin(), sortedMarkers.end(),
+        [](const AudioMarker& a, const AudioMarker& b) noexcept {
+            return a.frame < b.frame;
+        });
+
+    for (const auto& m : sortedMarkers) {
+        uint64_t f = std::min<uint64_t>(m.frame, buf.frameCount - 1);
+        if (snapZeroCrossings) {
+            f = SnapToZeroCrossing(buf, f, 256);
+        }
+        if (f > bounds.back().frame + 8 && f + 8 < buf.frameCount) {
+            bounds.push_back(Boundary{f, m.label});
+        }
+    }
+    bounds.push_back(Boundary{buf.frameCount, L"end"});
+
+    if (bounds.size() < 3) {
+        res.errorMessage = L"Markers must sit inside the sample to create multiple slices.";
+        return res;
+    }
+
+    const std::wstring stem = SanitizeFileStem(buf.fileName);
+    const size_t segCount = bounds.size() - 1;
+
+    for (size_t i = 0; i < segCount; ++i) {
+        const uint64_t s0 = bounds[i].frame;
+        const uint64_t s1 = bounds[i + 1].frame;
+        if (s1 <= s0 + 8) {
+            continue;
+        }
+
+        std::wstring tag = SanitizeFileStem(bounds[i].label);
+        if (tag.size() > 24) {
+            tag.resize(24);
+        }
+        const std::wstring slicePath = std::format(L"{}\\{}_m{:02}_{}.wav", dir, stem, i + 1, tag);
+
+        AudioBuffer sliceBuf{};
+        sliceBuf.sampleRate = buf.sampleRate;
+        sliceBuf.channels = buf.channels;
+        sliceBuf.frameCount = s1 - s0;
+        const size_t idx0 = static_cast<size_t>(s0 * buf.channels);
+        const size_t idx1 = static_cast<size_t>(s1 * buf.channels);
+        sliceBuf.samples.assign(buf.samples.begin() + idx0, buf.samples.begin() + idx1);
+        if (fadeMs > 0.0f) {
+            ApplyCosineFadesInPlace(sliceBuf.samples, sliceBuf.channels, sliceBuf.sampleRate, 0, sliceBuf.frameCount, fadeMs);
+        }
+
+        std::wstring err;
+        if (!SaveAudioWavAtomic(sliceBuf, slicePath, err, 0, sliceBuf.frameCount, false)) {
+            res.errorMessage = err;
+            return res;
+        }
+        res.exportedPaths.push_back(slicePath);
+    }
+
+    if (res.exportedPaths.empty()) {
+        res.errorMessage = L"No valid slices produced from markers.";
+        return res;
+    }
+    res.ok = true;
+    return res;
+}
+
 std::wstring BounceSelectionToTempWav(
     const AudioBuffer& buf,
     uint64_t startFrame,

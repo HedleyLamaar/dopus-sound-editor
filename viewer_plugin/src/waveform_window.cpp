@@ -3,10 +3,14 @@
 #include "ableton_core/cache_db.h"
 
 #include <windowsx.h>
+#include <commdlg.h>
+#include <shellapi.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
+#include <cstring>
 #include <cwchar>
 #include <cwctype>
 #include <format>
@@ -20,10 +24,32 @@ using Microsoft::WRL::ComPtr;
 namespace {
 
 constexpr wchar_t kWindowClassName[] = L"DOpusAbletonWaveformViewClass";
+constexpr wchar_t kRenamePropSelf[] = L"DOpusAbletonSelfPtr";
+constexpr wchar_t kRenamePropOldProc[] = L"DOpusAbletonOldEditProc";
 constexpr float kEdgeHitDip = 6.0f;
 constexpr float kMarkerHitDip = 5.0f;
-constexpr float kInlineSpecMinWidthDip = 235.0f;
+constexpr float kInlineSpecMinWidthDip = 250.0f;
 constexpr size_t kMaxUndoDepth = 16;
+
+constexpr std::array<uint32_t, 4> kPrimaryColorPresets = {0x4EA1D3u, 0xFF764Du, 0x3ECF8Eu, 0xA78BFAu};
+constexpr std::array<uint32_t, 4> kSecondaryColorPresets = {0x88CCF1u, 0xF5B942u, 0x86EFACu, 0xF472B6u};
+
+COLORREF RgbHexToColorRef(uint32_t rgb) noexcept {
+    return RGB((rgb >> 16) & 0xFFu, (rgb >> 8) & 0xFFu, rgb & 0xFFu);
+}
+
+uint32_t ColorRefToRgbHex(COLORREF c) noexcept {
+    return (static_cast<uint32_t>(GetRValue(c)) << 16) |
+           (static_cast<uint32_t>(GetGValue(c)) << 8) |
+           static_cast<uint32_t>(GetBValue(c));
+}
+
+std::wstring FormatD2dColorHex(const D2D1_COLOR_F& c) {
+    const int r = std::clamp(static_cast<int>(std::lround(c.r * 255.0f)), 0, 255);
+    const int g = std::clamp(static_cast<int>(std::lround(c.g * 255.0f)), 0, 255);
+    const int b = std::clamp(static_cast<int>(std::lround(c.b * 255.0f)), 0, 255);
+    return std::format(L"#{:02X}{:02X}{:02X}", r, g, b);
+}
 
 std::wstring FormatTimecode(double seconds) {
     if (seconds < 0.0 || !std::isfinite(seconds)) {
@@ -165,27 +191,111 @@ HWND WaveformWindow::Create(
 WaveformWindow::WaveformWindow(CreateKey, bool compactPreviewMode, CustomMessageHook customHook)
     : compactPreviewMode_(compactPreviewMode),
       customHook_(std::move(customHook)),
-      theme_(DetectSystemTheme()) {
+      hostDarkHint_(IsSystemDarkModeEnabled()) {
     settings_.Load();
     snapToZeroCrossing_ = settings_.snapZeroCrossing;
+    customPalette_.fill(RGB(128, 128, 128));
+    ApplyCurrentTheme();
 }
 
 WaveformWindow::~WaveformWindow() {
+    CommitInlineMarkerRename(true);
     CancelActiveLoad();
     player_.Stop();
     DiscardDeviceResources();
 }
 
+void WaveformWindow::ApplyCurrentTheme() noexcept {
+    theme_ = ResolveTheme(
+        settings_.themeMode,
+        hostDarkHint_,
+        settings_.wavePrimaryRgb,
+        settings_.waveSecondaryRgb);
+}
+
+void WaveformWindow::InvalidateSpectrogram() noexcept {
+    spectrogramBitmap_.Reset();
+    spectrogramDirty_ = true;
+}
+
+void WaveformWindow::EnsureSpectrogramBitmap() {
+    if (!spectrogramDirty_ && spectrogramBitmap_) {
+        return;
+    }
+    if (!renderTarget_ || !audioBuffer_ || audioBuffer_->frameCount == 0) {
+        return;
+    }
+
+    const uint8_t alpha = (settings_.specDisplayMode == 1) ? 165 : 255;
+    const ableton_core::SpectrogramData spec = ableton_core::ComputeSpectrogramHeatmap(
+        *audioBuffer_,
+        512,
+        96,
+        alpha);
+    if (spec.Empty()) {
+        spectrogramBitmap_.Reset();
+        spectrogramDirty_ = false;
+        return;
+    }
+
+    D2D1_BITMAP_PROPERTIES props = D2D1::BitmapProperties(
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+    spectrogramBitmap_.Reset();
+    const HRESULT hr = renderTarget_->CreateBitmap(
+        D2D1::SizeU(spec.widthCols, spec.heightBins),
+        spec.bgraPixels.data(),
+        spec.widthCols * 4u,
+        props,
+        &spectrogramBitmap_);
+    if (SUCCEEDED(hr)) {
+        spectrogramDirty_ = false;
+    }
+}
+
+void WaveformWindow::SyncAuditionGain() noexcept {
+    if (!settings_.loudnessMatchEnabled || !audioBuffer_) {
+        player_.SetGain(1.0f);
+        return;
+    }
+    // Target -14.0 LUFS with safe peak headroom ceiling (-0.5 dBFS) so quiet/spiky samples never clip.
+    const double lufs = loudnessStats_.integratedLufs;
+    if (lufs <= -65.0 || !std::isfinite(lufs)) {
+        player_.SetGain(1.0f);
+        return;
+    }
+    const double desiredDb = std::clamp(-14.0 - lufs, -24.0, 12.0);
+    double safeGain = std::pow(10.0, desiredDb / 20.0);
+    if (audioBuffer_->peakLinear > 1e-5f) {
+        const double maxSafe = 0.944 / static_cast<double>(audioBuffer_->peakLinear); // ~ -0.5 dBFS
+        safeGain = std::min(safeGain, maxSafe);
+    }
+    player_.SetGain(static_cast<float>(std::clamp(safeGain, 0.05, 4.0)));
+}
+
+void WaveformWindow::RefreshLoudnessStats() {
+    if (!audioBuffer_) {
+        loudnessStats_ = {};
+        return;
+    }
+    loudnessStats_ = ableton_core::ComputeBufferLoudnessStats(*audioBuffer_);
+    SyncAuditionGain();
+}
+
 void WaveformWindow::LoadFileAsync(std::wstring_view filePath) {
+    CommitInlineMarkerRename(true);
     CancelActiveLoad();
     player_.Stop();
     player_.SetBuffer(nullptr);
+    player_.ClearClipHold();
     SyncPlaybackTimer(false);
 
     audioBuffer_.reset();
+    loudnessStats_ = {};
+    InvalidateSpectrogram();
     alsInfo_.reset();
     alsScrollDip_ = 0.0f;
     alsMaxScrollDip_ = 0.0f;
+    hoveredAlsBtn_ = ButtonId::None;
     undoStack_.clear();
     hasUnsavedEdits_ = false;
     hasSelection_ = false;
@@ -233,6 +343,12 @@ void WaveformWindow::LoadFileAsync(std::wstring_view filePath) {
             if (cancelFlag->load(std::memory_order_acquire) || delivery->audioResult.cancelled) {
                 return;
             }
+            if (delivery->audioResult.Ok()) {
+                delivery->loudnessStats = ableton_core::ComputeBufferLoudnessStats(*delivery->audioResult.buffer);
+                if (cancelFlag->load(std::memory_order_acquire)) {
+                    return;
+                }
+            }
         }
 
         {
@@ -247,15 +363,20 @@ void WaveformWindow::LoadFileAsync(std::wstring_view filePath) {
 }
 
 void WaveformWindow::Clear() {
+    CommitInlineMarkerRename(true);
     CancelActiveLoad();
     player_.Stop();
     player_.SetBuffer(nullptr);
+    player_.ClearClipHold();
     SyncPlaybackTimer(false);
 
     audioBuffer_.reset();
+    loudnessStats_ = {};
+    InvalidateSpectrogram();
     alsInfo_.reset();
     alsScrollDip_ = 0.0f;
     alsMaxScrollDip_ = 0.0f;
+    hoveredAlsBtn_ = ButtonId::None;
     undoStack_.clear();
     hasUnsavedEdits_ = false;
     hasSelection_ = false;
@@ -280,7 +401,8 @@ void WaveformWindow::Clear() {
 }
 
 void WaveformWindow::SetDarkMode(bool dark) {
-    theme_ = dark ? MakeDarkTheme() : MakeLightTheme();
+    hostDarkHint_ = dark;
+    ApplyCurrentTheme();
     if (hwnd_ != nullptr && ::IsWindow(hwnd_)) {
         ::InvalidateRect(hwnd_, nullptr, FALSE);
     }
@@ -313,6 +435,8 @@ void WaveformWindow::ApplyPendingLoadResult() {
     viewMode_ = delivery->mode;
     if (delivery->mode == ViewMode::AlsProject) {
         audioBuffer_.reset();
+        loudnessStats_ = {};
+        InvalidateSpectrogram();
         player_.SetBuffer(nullptr);
         if (delivery->alsResult.Ok()) {
             alsInfo_ = std::move(delivery->alsResult.info);
@@ -329,6 +453,8 @@ void WaveformWindow::ApplyPendingLoadResult() {
     } else if (delivery->audioResult.Ok()) {
         alsInfo_.reset();
         audioBuffer_ = std::move(delivery->audioResult.buffer);
+        loudnessStats_ = delivery->loudnessStats;
+        InvalidateSpectrogram();
         LoadCachedMarkersIfNeeded();
         selectedMarkerIdx_ = -1;
         hoveredMarkerIdx_ = -1;
@@ -338,9 +464,12 @@ void WaveformWindow::ApplyPendingLoadResult() {
         ClearSelection();
         ResetViewRange();
         player_.SetBuffer(audioBuffer_);
+        SyncAuditionGain();
     } else {
         alsInfo_.reset();
         audioBuffer_.reset();
+        loudnessStats_ = {};
+        InvalidateSpectrogram();
         loadState_ = LoadState::Error;
         statusMessage_ = delivery->audioResult.errorMessage.empty()
             ? L"Unable to decode audio file."
@@ -597,6 +726,365 @@ void WaveformWindow::MoveMarker(size_t idx, uint64_t newFrame, bool applySnap) {
     markerDragDirty_ = true;
 }
 
+void WaveformWindow::JumpToMarker(bool next) {
+    if (!audioBuffer_ || audioBuffer_->frameCount == 0) {
+        return;
+    }
+    const uint64_t cur = player_.GetPlayheadFrame();
+    if (audioBuffer_->markers.empty()) {
+        player_.SeekToFrame(next ? audioBuffer_->frameCount - 1 : 0);
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+        return;
+    }
+
+    if (next) {
+        for (size_t i = 0; i < audioBuffer_->markers.size(); ++i) {
+            if (audioBuffer_->markers[i].frame > cur + 16) {
+                selectedMarkerIdx_ = static_cast<int>(i);
+                player_.SeekToFrame(audioBuffer_->markers[i].frame);
+                ::InvalidateRect(hwnd_, nullptr, FALSE);
+                return;
+            }
+        }
+        player_.SeekToFrame(audioBuffer_->frameCount - 1);
+    } else {
+        for (size_t i = audioBuffer_->markers.size(); i-- > 0;) {
+            if (audioBuffer_->markers[i].frame + 16 < cur) {
+                selectedMarkerIdx_ = static_cast<int>(i);
+                player_.SeekToFrame(audioBuffer_->markers[i].frame);
+                ::InvalidateRect(hwnd_, nullptr, FALSE);
+                return;
+            }
+        }
+        selectedMarkerIdx_ = -1;
+        player_.SeekToFrame(0);
+    }
+    ::InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+bool WaveformWindow::SelectAndLoopMarkerSegmentAtFrame(uint64_t frame) {
+    if (!audioBuffer_ || audioBuffer_->markers.empty() || audioBuffer_->frameCount < 16) {
+        return false;
+    }
+
+    uint64_t segStart = 0;
+    uint64_t segEnd = audioBuffer_->frameCount;
+    for (const auto& m : audioBuffer_->markers) {
+        if (m.frame <= frame) {
+            segStart = m.frame;
+        } else if (m.frame > frame) {
+            segEnd = m.frame;
+            break;
+        }
+    }
+
+    if (segEnd <= segStart + 8) {
+        return false;
+    }
+    SetSelectionFrames(segStart, segEnd, false);
+    player_.SetLoopEnabled(true);
+    player_.SeekToFrame(segStart);
+    ShowToast(L"Looping marker segment (drag to Live!)", false);
+    return true;
+}
+
+LRESULT CALLBACK WaveformWindow::RenameEditSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    auto* self = reinterpret_cast<WaveformWindow*>(::GetPropW(hwnd, kRenamePropSelf));
+    auto oldProc = reinterpret_cast<WNDPROC>(::GetPropW(hwnd, kRenamePropOldProc));
+
+    if (msg == WM_KEYDOWN) {
+        if (wParam == VK_RETURN && self != nullptr) {
+            self->CommitInlineMarkerRename(false);
+            return 0;
+        }
+        if (wParam == VK_ESCAPE && self != nullptr) {
+            self->CommitInlineMarkerRename(true);
+            return 0;
+        }
+    } else if (msg == WM_GETDLGCODE) {
+        return DLGC_WANTALLKEYS;
+    } else if (msg == WM_KILLFOCUS && self != nullptr) {
+        self->CommitInlineMarkerRename(false);
+        return 0;
+    } else if (msg == WM_NCDESTROY) {
+        ::RemovePropW(hwnd, kRenamePropSelf);
+        ::RemovePropW(hwnd, kRenamePropOldProc);
+    }
+
+    return (oldProc != nullptr) ? ::CallWindowProcW(oldProc, hwnd, msg, wParam, lParam) : ::DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+void WaveformWindow::BeginInlineMarkerRename(size_t idx) {
+    if (!audioBuffer_ || idx >= audioBuffer_->markers.size() || hwnd_ == nullptr) {
+        return;
+    }
+    CommitInlineMarkerRename(false);
+
+    const LayoutMetrics layout = ComputeLayout();
+    const D2D1_RECT_F flag = ComputeMarkerFlagRect(idx, layout);
+    const int editX = DipToPx(std::max(layout.rulerRect.left, flag.left));
+    const int editY = DipToPx(std::max(0.0f, flag.top - 1.0f));
+    const int editW = std::max(72, DipToPx(std::max(flag.right - flag.left, 82.0f)));
+    const int editH = std::max(18, DipToPx(flag.bottom - flag.top + 2.0f));
+
+    HWND edit = ::CreateWindowExW(
+        0,
+        L"EDIT",
+        audioBuffer_->markers[idx].label.c_str(),
+        WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL,
+        editX,
+        editY,
+        editW,
+        editH,
+        hwnd_,
+        nullptr,
+        reinterpret_cast<HINSTANCE>(::GetWindowLongPtrW(hwnd_, GWLP_HINSTANCE)),
+        nullptr);
+
+    if (edit == nullptr) {
+        return;
+    }
+
+    auto hFont = static_cast<HFONT>(::GetStockObject(DEFAULT_GUI_FONT));
+    ::SendMessageW(edit, WM_SETFONT, reinterpret_cast<WPARAM>(hFont), TRUE);
+    ::SendMessageW(edit, EM_SETLIMITTEXT, 64, 0);
+    ::SendMessageW(edit, EM_SETSEL, 0, -1);
+
+    auto oldProc = reinterpret_cast<WNDPROC>(::SetWindowLongPtrW(edit, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&WaveformWindow::RenameEditSubclassProc)));
+    ::SetPropW(edit, kRenamePropSelf, this);
+    ::SetPropW(edit, kRenamePropOldProc, reinterpret_cast<HANDLE>(oldProc));
+
+    renameEditHwnd_ = edit;
+    renamingMarkerIdx_ = static_cast<int>(idx);
+    ::SetFocus(edit);
+}
+
+void WaveformWindow::CommitInlineMarkerRename(bool cancel) {
+    if (renameCommitting_ || renameEditHwnd_ == nullptr) {
+        return;
+    }
+    renameCommitting_ = true;
+
+    HWND edit = renameEditHwnd_;
+    const int idx = renamingMarkerIdx_;
+    renameEditHwnd_ = nullptr;
+    renamingMarkerIdx_ = -1;
+
+    std::wstring newLabel;
+    if (!cancel && ::IsWindow(edit)) {
+        const int len = ::GetWindowTextLengthW(edit);
+        if (len > 0) {
+            newLabel.resize(static_cast<size_t>(len));
+            ::GetWindowTextW(edit, newLabel.data(), len + 1);
+            while (!newLabel.empty() && (newLabel.front() == L' ' || newLabel.front() == L'\t')) {
+                newLabel.erase(newLabel.begin());
+            }
+            while (!newLabel.empty() && (newLabel.back() == L' ' || newLabel.back() == L'\t')) {
+                newLabel.pop_back();
+            }
+        }
+    }
+
+    if (::IsWindow(edit)) {
+        ::DestroyWindow(edit);
+    }
+
+    if (!cancel && !newLabel.empty() && audioBuffer_ && idx >= 0 && idx < static_cast<int>(audioBuffer_->markers.size())) {
+        if (audioBuffer_->markers[static_cast<size_t>(idx)].label != newLabel) {
+            PushUndoSnapshot();
+            auto mutableCopy = std::make_shared<ableton_core::AudioBuffer>(*audioBuffer_);
+            mutableCopy->markers[static_cast<size_t>(idx)].label = newLabel;
+            audioBuffer_ = std::move(mutableCopy);
+            if (ableton_core::IsWavExtension(currentPath_)) {
+                hasUnsavedEdits_ = true;
+            }
+            PersistMarkersToCache();
+            ShowToast(std::format(L"Renamed marker -> {}", newLabel), false);
+        }
+    }
+
+    renameCommitting_ = false;
+    if (hwnd_ != nullptr && ::IsWindow(hwnd_)) {
+        ::SetFocus(hwnd_);
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void WaveformWindow::PerformExportSlicesFromMarkers() {
+    if (!audioBuffer_ || audioBuffer_->markers.empty()) {
+        ShowToast(L"Place at least one marker (M) first", true);
+        return;
+    }
+
+    const auto res = ableton_core::ExportSlicesFromMarkers(
+        *audioBuffer_,
+        snapToZeroCrossing_,
+        settings_.defaultFadeMs);
+    if (!res.ok) {
+        ShowToast(res.errorMessage.empty() ? L"Marker slice export failed." : res.errorMessage, true);
+        return;
+    }
+    ShowToast(std::format(L"Exported {} slice(s) from markers", res.exportedPaths.size()), false);
+}
+
+std::wstring WaveformWindow::BuildAlsReportText() const {
+    if (!alsInfo_) {
+        return {};
+    }
+    const auto& info = *alsInfo_;
+    std::wstring out;
+    out += std::format(L"Ableton Live Project X-Ray: {}\r\n", info.fileName);
+    out += std::format(L"Path: {}\r\n", info.filePath);
+    out += std::format(L"Version: {}\r\n", info.liveVersion.empty() ? L"Unknown" : info.liveVersion);
+    out += std::format(L"Tempo: {:.2f} BPM\r\n", info.tempoBpm);
+    if (!info.rootKey.empty()) {
+        out += std::format(L"Scale: {} {}\r\n", info.rootKey, info.scaleName);
+    }
+    out += std::format(
+        L"Tracks: {} MIDI, {} Audio, {} Group, {} Return\r\n",
+        info.midiTrackCount, info.audioTrackCount, info.groupTrackCount, info.returnTrackCount);
+    out += std::format(L"\r\nThird-Party Plugins ({}):\r\n", info.plugins.size());
+    for (const auto& p : info.plugins) {
+        out += std::format(L"  - [{}] {}\r\n", p.format, p.name);
+    }
+    out += std::format(L"\r\nMissing Samples ({} / {}):\r\n", info.missingSamples.size(), info.totalSampleRefs);
+    for (const auto& m : info.missingSamples) {
+        out += std::format(L"  - {}\r\n", m);
+    }
+    return out;
+}
+
+bool WaveformWindow::CopyTextToClipboard(std::wstring_view text) const {
+    if (text.empty() || !::OpenClipboard(hwnd_)) {
+        return false;
+    }
+    ::EmptyClipboard();
+    const size_t bytes = (text.size() + 1) * sizeof(wchar_t);
+    HGLOBAL hMem = ::GlobalAlloc(GMEM_MOVEABLE, bytes);
+    if (hMem == nullptr) {
+        ::CloseClipboard();
+        return false;
+    }
+    void* dst = ::GlobalLock(hMem);
+    if (dst != nullptr) {
+        std::memcpy(dst, text.data(), text.size() * sizeof(wchar_t));
+        static_cast<wchar_t*>(dst)[text.size()] = L'\0';
+        ::GlobalUnlock(hMem);
+        ::SetClipboardData(CF_UNICODETEXT, hMem);
+    } else {
+        ::GlobalFree(hMem);
+        ::CloseClipboard();
+        return false;
+    }
+    ::CloseClipboard();
+    return true;
+}
+
+void WaveformWindow::ExecuteAlsAction(ButtonId id) {
+    if (!alsInfo_) {
+        return;
+    }
+
+    switch (id) {
+        case ButtonId::AlsOpenLive:
+            ::ShellExecuteW(hwnd_, L"open", alsInfo_->filePath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            ShowToast(L"Opening project in Ableton Live...", false);
+            break;
+
+        case ButtonId::AlsMissingDir: {
+            if (!alsInfo_->missingSamples.empty()) {
+                std::wstring first = alsInfo_->missingSamples.front();
+                const size_t slash = first.find_last_of(L"\\/");
+                std::wstring dir = (slash != std::wstring::npos) ? first.substr(0, slash) : std::wstring{};
+                if (!dir.empty() && ::GetFileAttributesW(dir.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                    ::ShellExecuteW(hwnd_, L"explore", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                    ShowToast(L"Opened missing sample folder", false);
+                    break;
+                }
+            }
+            const size_t pSlash = alsInfo_->filePath.find_last_of(L"\\/");
+            if (pSlash != std::wstring::npos) {
+                const std::wstring projDir = alsInfo_->filePath.substr(0, pSlash);
+                ::ShellExecuteW(hwnd_, L"explore", projDir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                ShowToast(L"Opened project folder", false);
+            }
+            break;
+        }
+
+        case ButtonId::AlsCopyList: {
+            const std::wstring report = BuildAlsReportText();
+            if (CopyTextToClipboard(report)) {
+                ShowToast(L"Copied .als X-Ray report to clipboard", false);
+            } else {
+                ShowToast(L"Clipboard copy failed", true);
+            }
+            break;
+        }
+
+        case ButtonId::AlsSaveTxt: {
+            const std::wstring report = BuildAlsReportText();
+            const size_t dot = alsInfo_->filePath.find_last_of(L'.');
+            const std::wstring outPath = ((dot != std::wstring::npos) ? alsInfo_->filePath.substr(0, dot) : alsInfo_->filePath) + L"_xray.txt";
+            // UTF-8 write via Win32 Unicode API
+            const int utf8Len = ::WideCharToMultiByte(
+                CP_UTF8, 0, report.data(), static_cast<int>(report.size()), nullptr, 0, nullptr, nullptr);
+            if (utf8Len > 0) {
+                std::string utf8(static_cast<size_t>(utf8Len), '\0');
+                ::WideCharToMultiByte(
+                    CP_UTF8, 0, report.data(), static_cast<int>(report.size()), utf8.data(), utf8Len, nullptr, nullptr);
+                ableton_core::UniqueHandle hFile(::CreateFileW(
+                    outPath.c_str(),
+                    GENERIC_WRITE,
+                    FILE_SHARE_READ,
+                    nullptr,
+                    CREATE_ALWAYS,
+                    FILE_ATTRIBUTE_NORMAL,
+                    nullptr));
+                if (hFile) {
+                    DWORD written = 0;
+                    ::WriteFile(hFile.Get(), utf8.data(), static_cast<DWORD>(utf8.size()), &written, nullptr);
+                    ShowToast(L"Saved _xray.txt beside project", false);
+                    break;
+                }
+            }
+            ShowToast(L"Failed to write _xray.txt", true);
+            break;
+        }
+
+        default:
+            break;
+    }
+}
+
+void WaveformWindow::OpenWaveformColorPicker(bool primary) {
+    const uint32_t currentRgb = primary
+        ? (settings_.wavePrimaryRgb != 0 ? settings_.wavePrimaryRgb : (theme_.isDark ? 0x4EA1D3u : 0x2B7BB9u))
+        : (settings_.waveSecondaryRgb != 0 ? settings_.waveSecondaryRgb : (theme_.isDark ? 0x88CCF1u : 0x165383u));
+
+    CHOOSECOLORW cc{};
+    cc.lStructSize = sizeof(cc);
+    cc.hwndOwner = hwnd_;
+    cc.lpCustColors = customPalette_.data();
+    cc.rgbResult = RgbHexToColorRef(currentRgb);
+    cc.Flags = CC_FULLOPEN | CC_RGBINIT;
+
+    if (::ChooseColorW(&cc)) {
+        const uint32_t chosen = ColorRefToRgbHex(cc.rgbResult);
+        if (primary) {
+            settings_.wavePrimaryRgb = chosen;
+            ShowToast(std::format(L"Primary waveform color: #{:06X}", chosen), false);
+        } else {
+            settings_.waveSecondaryRgb = chosen;
+            ShowToast(std::format(L"Secondary waveform color: #{:06X}", chosen), false);
+        }
+        settings_.Save();
+        ApplyCurrentTheme();
+        if (hwnd_ != nullptr) {
+            ::InvalidateRect(hwnd_, nullptr, FALSE);
+        }
+    }
+}
+
 void WaveformWindow::ApplyDspResult(ableton_core::DspResult result, bool clearSelectionAfter) {
     if (!result.Ok()) {
         ShowToast(result.message.empty() ? L"DSP operation skipped." : result.message, true);
@@ -608,6 +1096,8 @@ void WaveformWindow::ApplyDspResult(ableton_core::DspResult result, bool clearSe
     const bool wasPlaying = player_.IsPlaying();
     audioBuffer_ = std::move(result.buffer);
     hasUnsavedEdits_ = true;
+    InvalidateSpectrogram();
+    RefreshLoudnessStats();
     if (selectedMarkerIdx_ >= static_cast<int>(audioBuffer_->markers.size())) {
         selectedMarkerIdx_ = -1;
     }
@@ -639,6 +1129,8 @@ void WaveformWindow::PerformUndo() {
     selectedMarkerIdx_ = -1;
     hoveredMarkerIdx_ = -1;
     draggingMarkerIdx_ = -1;
+    InvalidateSpectrogram();
+    RefreshLoudnessStats();
 
     ClearSelection();
     ResetViewRange();
@@ -729,9 +1221,25 @@ void WaveformWindow::BeginDragSelectionToAbleton() {
     }
 }
 
-void WaveformWindow::ExecuteSettingsItem(SettingsItem item) {
+void WaveformWindow::ExecuteSettingsItem(SettingsHitId item) {
+    auto cycleValue = [](float cur, const float* vals, size_t n) -> float {
+        for (size_t i = 0; i < n; ++i) {
+            if (std::fabs(cur - vals[i]) < 0.05f) {
+                return vals[(i + 1) % n];
+            }
+        }
+        return vals[0];
+    };
+
     switch (item) {
-        case SettingsItem::ToggleTooltips:
+        case SettingsHitId::TabGeneral:
+            settingsTab_ = SettingsTab::General;
+            return;
+        case SettingsHitId::TabColors:
+            settingsTab_ = SettingsTab::ColorsAndDsp;
+            return;
+
+        case SettingsHitId::ToggleTooltips:
             settings_.showTooltips = !settings_.showTooltips;
             settings_.Save();
             if (!settings_.showTooltips) {
@@ -740,24 +1248,112 @@ void WaveformWindow::ExecuteSettingsItem(SettingsItem item) {
             ShowToast(settings_.showTooltips ? L"Tooltips: ON" : L"Tooltips: OFF", false);
             break;
 
-        case SettingsItem::ToggleDefaultSnap:
+        case SettingsHitId::ToggleShortcutHints:
+            settings_.showShortcutHints = !settings_.showShortcutHints;
+            settings_.Save();
+            ShowToast(settings_.showShortcutHints ? L"Shortcut hints: ON" : L"Shortcut hints: OFF", false);
+            break;
+
+        case SettingsHitId::ToggleDefaultSnap:
             settings_.snapZeroCrossing = !settings_.snapZeroCrossing;
             snapToZeroCrossing_ = settings_.snapZeroCrossing;
             settings_.Save();
             ShowToast(snapToZeroCrossing_ ? L"Default snap: ON" : L"Default snap: OFF", false);
             break;
 
-        case SettingsItem::ToggleDragFades:
+        case SettingsHitId::ToggleDragFades:
             settings_.microFadesOnDrag = !settings_.microFadesOnDrag;
             settings_.Save();
             ShowToast(settings_.microFadesOnDrag ? L"Drag micro-fades: ON" : L"Drag micro-fades: OFF", false);
             break;
 
-        case SettingsItem::ToggleNormTarget:
-            settings_.normalizeTargetDbfs = (settings_.normalizeTargetDbfs <= -2.0f) ? -0.1f : -3.0f;
+        case SettingsHitId::ToggleLoudnessMatch:
+            settings_.loudnessMatchEnabled = !settings_.loudnessMatchEnabled;
+            settings_.Save();
+            SyncAuditionGain();
+            ShowToast(settings_.loudnessMatchEnabled ? L"Loudness match (-14 LUFS): ON" : L"Loudness match: OFF", false);
+            break;
+
+        case SettingsHitId::CycleThemeMode: {
+            settings_.themeMode = (settings_.themeMode + 1) % 3;
+            settings_.Save();
+            ApplyCurrentTheme();
+            const wchar_t* name = (settings_.themeMode == 1) ? L"Dark" : (settings_.themeMode == 2 ? L"Light" : L"Auto");
+            ShowToast(std::format(L"Theme mode: {}", name), false);
+            break;
+        }
+
+        case SettingsHitId::CycleNormTarget: {
+            constexpr float kNormOpts[] = {-0.1f, -1.0f, -3.0f, -6.0f};
+            settings_.normalizeTargetDbfs = cycleValue(settings_.normalizeTargetDbfs, kNormOpts, std::size(kNormOpts));
             settings_.Save();
             ShowToast(std::format(L"Norm target: {:+.1f} dBFS", settings_.normalizeTargetDbfs), false);
             break;
+        }
+
+        case SettingsHitId::CycleStripThresh: {
+            constexpr float kThreshOpts[] = {-60.0f, -48.0f, -36.0f, -24.0f};
+            settings_.stripSilenceThresholdDbfs = cycleValue(settings_.stripSilenceThresholdDbfs, kThreshOpts, std::size(kThreshOpts));
+            settings_.Save();
+            ShowToast(std::format(L"Strip threshold: {:.0f} dBFS", settings_.stripSilenceThresholdDbfs), false);
+            break;
+        }
+
+        case SettingsHitId::CycleStripPad: {
+            constexpr float kPadOpts[] = {0.0f, 5.0f, 10.0f, 20.0f};
+            settings_.stripSilencePadMs = cycleValue(settings_.stripSilencePadMs, kPadOpts, std::size(kPadOpts));
+            settings_.Save();
+            ShowToast(std::format(L"Strip pad: {:.0f} ms", settings_.stripSilencePadMs), false);
+            break;
+        }
+
+        case SettingsHitId::CycleFadeMs: {
+            constexpr float kFadeOpts[] = {1.0f, 3.0f, 5.0f, 10.0f};
+            settings_.defaultFadeMs = cycleValue(settings_.defaultFadeMs, kFadeOpts, std::size(kFadeOpts));
+            settings_.Save();
+            ShowToast(std::format(L"Default fade: {:.1f} ms", settings_.defaultFadeMs), false);
+            break;
+        }
+
+        case SettingsHitId::PickPrimaryColor:
+            OpenWaveformColorPicker(true);
+            break;
+
+        case SettingsHitId::PickSecondaryColor:
+            OpenWaveformColorPicker(false);
+            break;
+
+        case SettingsHitId::ResetColors:
+            settings_.wavePrimaryRgb = 0;
+            settings_.waveSecondaryRgb = 0;
+            settings_.Save();
+            ApplyCurrentTheme();
+            ShowToast(L"Reset waveform colors to theme defaults", false);
+            break;
+
+        case SettingsHitId::PresetPrimary0:
+        case SettingsHitId::PresetPrimary1:
+        case SettingsHitId::PresetPrimary2:
+        case SettingsHitId::PresetPrimary3: {
+            const size_t idx = static_cast<size_t>(item) - static_cast<size_t>(SettingsHitId::PresetPrimary0);
+            settings_.wavePrimaryRgb = kPrimaryColorPresets[idx];
+            settings_.Save();
+            ApplyCurrentTheme();
+            ShowToast(std::format(L"Primary color: #{:06X}", settings_.wavePrimaryRgb), false);
+            break;
+        }
+
+        case SettingsHitId::PresetSecondary0:
+        case SettingsHitId::PresetSecondary1:
+        case SettingsHitId::PresetSecondary2:
+        case SettingsHitId::PresetSecondary3: {
+            const size_t idx = static_cast<size_t>(item) - static_cast<size_t>(SettingsHitId::PresetSecondary0);
+            settings_.waveSecondaryRgb = kSecondaryColorPresets[idx];
+            settings_.Save();
+            ApplyCurrentTheme();
+            ShowToast(std::format(L"Secondary color: #{:06X}", settings_.waveSecondaryRgb), false);
+            break;
+        }
 
         default:
             break;
@@ -786,13 +1382,13 @@ void WaveformWindow::HideTooltip() noexcept {
     tooltipVisible_ = false;
 }
 
-void WaveformWindow::ExecuteButtonAction(ButtonId id, bool shiftHeld) {
+void WaveformWindow::ExecuteButtonAction(ButtonId id, bool shiftHeld, bool rightClick) {
     if (id == ButtonId::Settings) {
         settingsOpen_ = !settingsOpen_;
         if (settingsOpen_) {
             infoPopupOpen_ = false;
         }
-        hoveredSettingsItem_ = SettingsItem::None;
+        hoveredSettingsItem_ = SettingsHitId::None;
         HideTooltip();
         if (hwnd_ != nullptr) {
             ::InvalidateRect(hwnd_, nullptr, FALSE);
@@ -809,6 +1405,12 @@ void WaveformWindow::ExecuteButtonAction(ButtonId id, bool shiftHeld) {
         if (hwnd_ != nullptr) {
             ::InvalidateRect(hwnd_, nullptr, FALSE);
         }
+        return;
+    }
+
+    if (id == ButtonId::ClipBadge) {
+        player_.ClearClipHold();
+        ShowToast(L"Cleared clip-hold indicator", false);
         return;
     }
 
@@ -835,6 +1437,37 @@ void WaveformWindow::ExecuteButtonAction(ButtonId id, bool shiftHeld) {
             ShowToast(snapToZeroCrossing_ ? L"Zero-crossing snap: ON" : L"Zero-crossing snap: OFF", false);
             break;
 
+        case ButtonId::SpecToggle: {
+            settings_.specDisplayMode = (settings_.specDisplayMode + 1) % 3;
+            settings_.Save();
+            InvalidateSpectrogram();
+            const wchar_t* label = (settings_.specDisplayMode == 1)
+                ? L"View: Waveform + Spectrogram overlay"
+                : (settings_.specDisplayMode == 2 ? L"View: Spectrogram heatmap" : L"View: Waveform only");
+            ShowToast(label, false);
+            break;
+        }
+
+        case ButtonId::PitchBadge: {
+            if (shiftHeld) {
+                player_.SetPitchSemitones(0.0f);
+                ShowToast(L"Pitch reset: 0 st", false);
+            } else {
+                const float delta = rightClick ? -1.0f : 1.0f;
+                const float next = std::clamp(player_.GetPitchSemitones() + delta, -12.0f, 12.0f);
+                player_.SetPitchSemitones(next);
+                ShowToast(std::format(L"Audition pitch: {:+.0f} st", next), false);
+            }
+            break;
+        }
+
+        case ButtonId::LoudnessMatch:
+            settings_.loudnessMatchEnabled = !settings_.loudnessMatchEnabled;
+            settings_.Save();
+            SyncAuditionGain();
+            ShowToast(settings_.loudnessMatchEnabled ? L"Loudness match (-14 LUFS): ON" : L"Loudness match: OFF", false);
+            break;
+
         case ButtonId::DspTrim:
             if (HasSelection()) {
                 ApplyDspResult(ableton_core::DspTrimToSelection(*audioBuffer_, selStartFrame_, selEndFrame_), true);
@@ -844,7 +1477,9 @@ void WaveformWindow::ExecuteButtonAction(ButtonId id, bool shiftHeld) {
             break;
 
         case ButtonId::DspStrip:
-            ApplyDspResult(ableton_core::DspStripSilence(*audioBuffer_, -48.0f, 5.0f), true);
+            ApplyDspResult(
+                ableton_core::DspStripSilence(*audioBuffer_, settings_.stripSilenceThresholdDbfs, settings_.stripSilencePadMs),
+                true);
             break;
 
         case ButtonId::DspNormalize: {
@@ -870,7 +1505,7 @@ void WaveformWindow::ExecuteButtonAction(ButtonId id, bool shiftHeld) {
             break;
 
         case ButtonId::DspMicroFade:
-            ApplyDspResult(ableton_core::DspApplyMicroFades(*audioBuffer_, 3.0f, selA, selB), false);
+            ApplyDspResult(ableton_core::DspApplyMicroFades(*audioBuffer_, settings_.defaultFadeMs, selA, selB), false);
             break;
 
         case ButtonId::MarkerAdd:
@@ -879,6 +1514,10 @@ void WaveformWindow::ExecuteButtonAction(ButtonId id, bool shiftHeld) {
 
         case ButtonId::MarkerDel:
             DeleteSelectedMarker();
+            break;
+
+        case ButtonId::MarkerSplit:
+            PerformExportSlicesFromMarkers();
             break;
 
         case ButtonId::Undo:
@@ -978,7 +1617,8 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         }
 
         case WM_SETTINGCHANGE: {
-            theme_ = DetectSystemTheme();
+            hostDarkHint_ = IsSystemDarkModeEnabled();
+            ApplyCurrentTheme();
             ::InvalidateRect(hwnd_, nullptr, FALSE);
             return 0;
         }
@@ -1015,7 +1655,8 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case WM_MOUSELEAVE: {
             hoveredButton_ = ButtonId::None;
-            hoveredSettingsItem_ = SettingsItem::None;
+            hoveredAlsBtn_ = ButtonId::None;
+            hoveredSettingsItem_ = SettingsHitId::None;
             hoveredMarkerIdx_ = -1;
             HideTooltip();
             ::InvalidateRect(hwnd_, nullptr, FALSE);
@@ -1036,13 +1677,23 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case WM_LBUTTONDOWN: {
             ::SetFocus(hwnd_);
-            if (viewMode_ == ViewMode::AlsProject) {
-                return 0;
-            }
             const int pxX = GET_X_LPARAM(lParam);
             const int pxY = GET_Y_LPARAM(lParam);
             const float x = PxToDip(pxX);
             const float y = PxToDip(pxY);
+            if (viewMode_ == ViewMode::AlsProject && loadState_ == LoadState::Ready && alsInfo_) {
+                RECT rc{};
+                ::GetClientRect(hwnd_, &rc);
+                const float wDip = std::max(1.0f, PxToDip(rc.right - rc.left));
+                const auto alsBtns = ComputeAlsHeaderButtons(wDip);
+                for (const auto& b : alsBtns) {
+                    if (b.enabled && PointInRect(x, y, b.rect)) {
+                        ExecuteAlsAction(b.id);
+                        return 0;
+                    }
+                }
+                return 0;
+            }
             const bool shiftHeld = (wParam & MK_SHIFT) != 0;
             const bool altHeld = (::GetKeyState(VK_MENU) & 0x8000) != 0;
 
@@ -1050,20 +1701,20 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
 
             if (settingsOpen_) {
                 const D2D1_RECT_F popRect = ComputeSettingsPopoverRect(layout);
-                const SettingsItem item = HitTestSettingsItem(x, y, popRect);
-                if (item != SettingsItem::None) {
+                const SettingsHitId item = HitTestSettings(x, y, popRect);
+                if (item != SettingsHitId::None) {
                     ExecuteSettingsItem(item);
                     ::InvalidateRect(hwnd_, nullptr, FALSE);
                     return 0;
                 }
                 if (HitTestButton(x, y, layout) == ButtonId::Settings) {
                     settingsOpen_ = false;
-                    hoveredSettingsItem_ = SettingsItem::None;
+                    hoveredSettingsItem_ = SettingsHitId::None;
                     ::InvalidateRect(hwnd_, nullptr, FALSE);
                     return 0;
                 }
                 settingsOpen_ = false;
-                hoveredSettingsItem_ = SettingsItem::None;
+                hoveredSettingsItem_ = SettingsHitId::None;
                 ::InvalidateRect(hwnd_, nullptr, FALSE);
                 if (PointInRect(x, y, popRect)) {
                     return 0;
@@ -1190,9 +1841,15 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             const float x = PxToDip(GET_X_LPARAM(lParam));
             const float y = PxToDip(GET_Y_LPARAM(lParam));
             const LayoutMetrics layout = ComputeLayout();
+            const ButtonId rBtn = HitTestButton(x, y, layout);
             // Right-click NORM button normalizes to -3.0 dBFS as a quick shortcut.
-            if (HitTestButton(x, y, layout) == ButtonId::DspNormalize) {
-                ExecuteButtonAction(ButtonId::DspNormalize, true);
+            if (rBtn == ButtonId::DspNormalize) {
+                ExecuteButtonAction(ButtonId::DspNormalize, true, true);
+                return 0;
+            }
+            // Right-click PitchBadge lowers pitch by 1 semitone.
+            if (rBtn == ButtonId::PitchBadge) {
+                ExecuteButtonAction(ButtonId::PitchBadge, (wParam & MK_SHIFT) != 0, true);
                 return 0;
             }
             // Right-click a marker flag / line to delete it quickly.
@@ -1207,13 +1864,33 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         }
 
         case WM_LBUTTONDBLCLK: {
-            if (viewMode_ == ViewMode::AlsProject) {
+            if (viewMode_ == ViewMode::AlsProject || loadState_ != LoadState::Ready || !audioBuffer_) {
                 return 0;
             }
             const float x = PxToDip(GET_X_LPARAM(lParam));
             const float y = PxToDip(GET_Y_LPARAM(lParam));
             const LayoutMetrics layout = ComputeLayout();
-            if (PointInRect(x, y, layout.canvasRect) && loadState_ == LoadState::Ready) {
+            const bool ctrlHeld = (wParam & MK_CONTROL) != 0;
+
+            // Double-click a marker flag pill -> inline rename!
+            if (PointInRect(x, y, layout.rulerRect)) {
+                const int markerHit = HitTestMarker(x, y, layout);
+                if (markerHit >= 0) {
+                    BeginInlineMarkerRename(static_cast<size_t>(markerHit));
+                    return 0;
+                }
+                ResetViewRange();
+                ::InvalidateRect(hwnd_, nullptr, FALSE);
+                return 0;
+            }
+
+            if (PointInRect(x, y, layout.canvasRect)) {
+                if (!ctrlHeld && !audioBuffer_->markers.empty()) {
+                    const uint64_t frame = DipXToFrame(x, layout.canvasRect);
+                    if (SelectAndLoopMarkerSegmentAtFrame(frame)) {
+                        return 0;
+                    }
+                }
                 ResetViewRange();
                 ::InvalidateRect(hwnd_, nullptr, FALSE);
             }
@@ -1244,11 +1921,6 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         }
 
         case WM_MOUSEMOVE: {
-            if (viewMode_ == ViewMode::AlsProject) {
-                ::SetCursor(::LoadCursorW(nullptr, IDC_ARROW));
-                return 0;
-            }
-
             TRACKMOUSEEVENT tme{};
             tme.cbSize = sizeof(tme);
             tme.dwFlags = TME_LEAVE;
@@ -1259,11 +1931,33 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             const int pxY = GET_Y_LPARAM(lParam);
             const float x = PxToDip(pxX);
             const float y = PxToDip(pxY);
+
+            if (viewMode_ == ViewMode::AlsProject) {
+                ButtonId newHover = ButtonId::None;
+                if (loadState_ == LoadState::Ready && alsInfo_) {
+                    RECT rc{};
+                    ::GetClientRect(hwnd_, &rc);
+                    const float wDip = std::max(1.0f, PxToDip(rc.right - rc.left));
+                    for (const auto& b : ComputeAlsHeaderButtons(wDip)) {
+                        if (b.enabled && PointInRect(x, y, b.rect)) {
+                            newHover = b.id;
+                            break;
+                        }
+                    }
+                }
+                if (newHover != hoveredAlsBtn_) {
+                    hoveredAlsBtn_ = newHover;
+                    ::InvalidateRect(hwnd_, nullptr, FALSE);
+                }
+                ::SetCursor(::LoadCursorW(nullptr, newHover != ButtonId::None ? IDC_HAND : IDC_ARROW));
+                return 0;
+            }
+
             const LayoutMetrics layout = ComputeLayout();
 
             if (settingsOpen_) {
                 const D2D1_RECT_F popRect = ComputeSettingsPopoverRect(layout);
-                const SettingsItem item = HitTestSettingsItem(x, y, popRect);
+                const SettingsHitId item = HitTestSettings(x, y, popRect);
                 if (item != hoveredSettingsItem_) {
                     hoveredSettingsItem_ = item;
                     ::InvalidateRect(hwnd_, nullptr, FALSE);
@@ -1377,9 +2071,16 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
             ::ScreenToClient(hwnd_, &pt);
             const float dipX = PxToDip(pt.x);
+            const float dipY = PxToDip(pt.y);
+            const LayoutMetrics layout = ComputeLayout();
+
+            // Mouse wheel while hovering PitchBadge adjusts varispeed pitch ±1 semitone.
+            if (HitTestButton(dipX, dipY, layout) == ButtonId::PitchBadge) {
+                ExecuteButtonAction(ButtonId::PitchBadge, false, delta < 0);
+                return 0;
+            }
 
             if (shiftHeld) {
-                const LayoutMetrics layout = ComputeLayout();
                 const float canvasW = std::max(1.0f, layout.canvasRect.right - layout.canvasRect.left);
                 const float panStep = (delta > 0 ? 0.15f : -0.15f) * canvasW;
                 PanByDipDelta(panStep);
@@ -1396,7 +2097,12 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 return 0;
             }
             const bool ctrlHeld = (::GetKeyState(VK_CONTROL) & 0x8000) != 0;
+            const bool shiftHeld = (::GetKeyState(VK_SHIFT) & 0x8000) != 0;
 
+            if (ctrlHeld && shiftHeld && wParam == 'M') {
+                PerformExportSlicesFromMarkers();
+                return 0;
+            }
             if (ctrlHeld && wParam == 'Z') {
                 PerformUndo();
                 return 0;
@@ -1421,6 +2127,12 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 case 'M':
                     AddMarkerAtFrame(player_.GetPlayheadFrame());
                     return 0;
+                case VK_OEM_4: // '[' previous marker
+                    JumpToMarker(false);
+                    return 0;
+                case VK_OEM_6: // ']' next marker
+                    JumpToMarker(true);
+                    return 0;
                 case VK_DELETE:
                 case VK_BACK:
                     if (selectedMarkerIdx_ >= 0) {
@@ -1430,7 +2142,7 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 case VK_ESCAPE:
                     if (settingsOpen_) {
                         settingsOpen_ = false;
-                        hoveredSettingsItem_ = SettingsItem::None;
+                        hoveredSettingsItem_ = SettingsHitId::None;
                     } else if (infoPopupOpen_) {
                         infoPopupOpen_ = false;
                     } else {
@@ -1615,12 +2327,49 @@ HRESULT WaveformWindow::EnsureDeviceResources() {
 }
 
 void WaveformWindow::DiscardDeviceResources() noexcept {
+    spectrogramBitmap_.Reset();
+    spectrogramDirty_ = true;
     brush_.Reset();
     renderTarget_.Reset();
 }
 
 void WaveformWindow::UpdateDpi(UINT newDpi) noexcept {
     dpi_ = (newDpi > 0) ? static_cast<float>(newDpi) : 96.0f;
+}
+
+std::vector<WaveformWindow::ToolbarButton> WaveformWindow::ComputeAlsHeaderButtons(float widthDip) const {
+    std::vector<ToolbarButton> btns;
+    if (!alsInfo_) {
+        return btns;
+    }
+    const bool hasMissing = !alsInfo_->missingSamples.empty();
+    float right = widthDip - 14.0f;
+    constexpr float kTop = 14.0f;
+    constexpr float kBot = 38.0f;
+    constexpr float kGap = 6.0f;
+
+    auto pushRight = [&](ButtonId id, float w, std::wstring label, bool enabled, bool accent = false) {
+        if (right - w < 180.0f) {
+            return;
+        }
+        btns.push_back(ToolbarButton{
+            id,
+            D2D1::RectF(right - w, kTop, right, kBot),
+            std::move(label),
+            false,
+            enabled,
+            false,
+            accent,
+            false
+        });
+        right -= (w + kGap);
+    };
+
+    pushRight(ButtonId::AlsSaveTxt, 68.0f, L"SAVE TXT", true);
+    pushRight(ButtonId::AlsCopyList, 72.0f, L"COPY LIST", true);
+    pushRight(ButtonId::AlsMissingDir, 86.0f, L"MISSING DIR", hasMissing);
+    pushRight(ButtonId::AlsOpenLive, 92.0f, L"OPEN IN LIVE", true, true);
+    return btns;
 }
 
 WaveformWindow::LayoutMetrics WaveformWindow::ComputeLayout() const {
@@ -1644,13 +2393,14 @@ WaveformWindow::LayoutMetrics WaveformWindow::ComputeLayout() const {
     const bool ready = (loadState_ == LoadState::Ready && audioBuffer_ != nullptr);
     const bool stereo = ready && (audioBuffer_->channels >= 2);
     const bool hasSel = ready && HasSelection();
+    const bool hasMarkers = ready && !audioBuffer_->markers.empty();
 
-    // Row 1: Transport & Drag-to-Ableton buttons
+    // Row 1: Transport, Spec, Pitch, Match, Drag-to-Ableton & Settings
     float x = kPad;
     const float r1Top = 5.0f;
     const float r1Bot = row1H - 5.0f;
 
-    auto addRow1Btn = [&](ButtonId id, float width, std::wstring label, bool active, bool enabled, bool isDragPill = false) {
+    auto addRow1Btn = [&](ButtonId id, float width, std::wstring label, bool active, bool enabled, bool isDragPill = false, bool isAlert = false) {
         m.buttons.push_back(ToolbarButton{
             id,
             D2D1::RectF(x, r1Top, x + width, r1Bot),
@@ -1658,18 +2408,37 @@ WaveformWindow::LayoutMetrics WaveformWindow::ComputeLayout() const {
             active,
             enabled,
             isDragPill,
-            false
+            false,
+            isAlert
         });
         x += width + 5.0f;
     };
 
-    addRow1Btn(ButtonId::Play, 54.0f, player_.IsPlaying() ? L"PAUSE" : L"PLAY", player_.IsPlaying(), ready);
-    addRow1Btn(ButtonId::Loop, 46.0f, L"LOOP", player_.IsLoopEnabled(), ready);
-    addRow1Btn(ButtonId::Snap, 48.0f, L"SNAP", snapToZeroCrossing_, ready);
-    addRow1Btn(ButtonId::DragToLive, 90.0f, L"DRAG -> LIVE", false, ready, true);
+    addRow1Btn(ButtonId::Play, 52.0f, player_.IsPlaying() ? L"PAUSE" : L"PLAY", player_.IsPlaying(), ready);
+    addRow1Btn(ButtonId::Loop, 44.0f, L"LOOP", player_.IsLoopEnabled(), ready);
+    addRow1Btn(ButtonId::Snap, 44.0f, L"SNAP", snapToZeroCrossing_, ready);
+
+    const std::wstring specLabel = (settings_.specDisplayMode == 1)
+        ? L"SPEC+"
+        : (settings_.specDisplayMode == 2 ? L"SPEC" : L"WAVE");
+    if (w >= 460.0f) {
+        addRow1Btn(ButtonId::SpecToggle, 48.0f, specLabel, settings_.specDisplayMode != 0, ready);
+    }
+
+    const int pitchInt = static_cast<int>(std::lround(player_.GetPitchSemitones()));
+    const std::wstring pitchLabel = (pitchInt == 0) ? L"0st" : std::format(L"{:+}st", pitchInt);
+    if (w >= 540.0f) {
+        addRow1Btn(ButtonId::PitchBadge, 42.0f, pitchLabel, pitchInt != 0, ready);
+    }
+    if (w >= 610.0f) {
+        addRow1Btn(ButtonId::LoudnessMatch, 50.0f, L"MATCH", settings_.loudnessMatchEnabled, ready);
+    }
+
+    addRow1Btn(ButtonId::DragToLive, 86.0f, L"DRAG -> LIVE", false, ready, true);
 
     constexpr float kSettingsW = 42.0f;
-    const float settingsLeft = std::max(x + 6.0f, w - kPad - kSettingsW);
+    float rightEdge = w - kPad;
+    const float settingsLeft = std::max(x + 6.0f, rightEdge - kSettingsW);
     m.buttons.push_back(ToolbarButton{
         ButtonId::Settings,
         D2D1::RectF(settingsLeft, r1Top, settingsLeft + kSettingsW, r1Bot),
@@ -1677,11 +2446,28 @@ WaveformWindow::LayoutMetrics WaveformWindow::ComputeLayout() const {
         settingsOpen_,
         true,
         false,
+        false,
         false
     });
+    rightEdge = settingsLeft - 5.0f;
 
-    const float textMaxRight = std::max(x + 6.0f, settingsLeft - 8.0f);
-    m.timeTextRect = D2D1::RectF(x + 6.0f, 0.0f, std::min(x + 210.0f, textMaxRight), row1H);
+    const bool clipActive = ready && (loudnessStats_.clipped || player_.HasOutputClipped());
+    if (clipActive && rightEdge - 40.0f >= x + 6.0f) {
+        m.buttons.push_back(ToolbarButton{
+            ButtonId::ClipBadge,
+            D2D1::RectF(rightEdge - 38.0f, r1Top, rightEdge, r1Bot),
+            L"CLIP",
+            false,
+            true,
+            false,
+            false,
+            true
+        });
+        rightEdge -= 43.0f;
+    }
+
+    const float textMaxRight = std::max(x + 6.0f, rightEdge - 4.0f);
+    m.timeTextRect = D2D1::RectF(x + 6.0f, 0.0f, std::min(x + 190.0f, textMaxRight), row1H);
     m.specTextRect = D2D1::RectF(std::min(m.timeTextRect.right + 6.0f, textMaxRight), 0.0f, textMaxRight, row1H);
 
     // When the viewer pane is too narrow for the full inline format/rate/peak string,
@@ -1691,7 +2477,7 @@ WaveformWindow::LayoutMetrics WaveformWindow::ComputeLayout() const {
         m.timeTextRect.right = textMaxRight;
     }
 
-    // Row 2: Quick DSP Toolbar + Markers + Undo / Save
+    // Row 2: Quick DSP Toolbar + Markers (+M / -M / SLICES) + Undo / Save
     float dx = kPad;
     const float r2Top = row1H + 4.0f;
     const float r2Bot = row1H + row2H - 4.0f;
@@ -1707,7 +2493,8 @@ WaveformWindow::LayoutMetrics WaveformWindow::ComputeLayout() const {
             false,
             enabled,
             false,
-            accent
+            accent,
+            false
         });
         dx += width + 4.0f;
     };
@@ -1727,6 +2514,7 @@ WaveformWindow::LayoutMetrics WaveformWindow::ComputeLayout() const {
     dx += 4.0f;
     addDspBtn(ButtonId::MarkerAdd, 30.0f, L"+M", ready);
     addDspBtn(ButtonId::MarkerDel, 30.0f, L"-M", hasSelectedMarker);
+    addDspBtn(ButtonId::MarkerSplit, 48.0f, L"SLICES", hasMarkers);
     dx += 6.0f;
     addDspBtn(ButtonId::Undo, 44.0f, L"UNDO", ready && !undoStack_.empty());
     addDspBtn(ButtonId::Save, 44.0f, L"SAVE", ready && hasUnsavedEdits_, hasUnsavedEdits_);
@@ -1987,7 +2775,7 @@ void WaveformWindow::Render() {
 
 void WaveformWindow::DrawButton(const ToolbarButton& btn) {
     const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(btn.rect, 4.0f, 4.0f);
-    const bool hovered = (hoveredButton_ == btn.id) && btn.enabled;
+    const bool hovered = (hoveredButton_ == btn.id || hoveredAlsBtn_ == btn.id) && btn.enabled;
 
     D2D1_COLOR_F bg = theme_.buttonBg;
     D2D1_COLOR_F fg = theme_.textPrimary;
@@ -1995,6 +2783,9 @@ void WaveformWindow::DrawButton(const ToolbarButton& btn) {
     if (!btn.enabled) {
         bg = theme_.buttonDisabled;
         fg = theme_.textDisabled;
+    } else if (btn.isAlert) {
+        bg = theme_.clipWarning;
+        fg = D2D1::ColorF(D2D1::ColorF::White);
     } else if (btn.isDragPill) {
         bg = hovered ? theme_.dragPillHover : theme_.dragPillBg;
         fg = D2D1::ColorF(D2D1::ColorF::White);
@@ -2009,7 +2800,7 @@ void WaveformWindow::DrawButton(const ToolbarButton& btn) {
     renderTarget_->FillRoundedRectangle(rr, brush_.Get());
 
     brush_->SetColor(fg);
-    const bool isRow2 = (btn.rect.top >= 30.0f);
+    const bool isRow2 = (viewMode_ == ViewMode::Audio) && (btn.rect.top >= 30.0f);
     IDWriteTextFormat* fmt = isRow2 ? smallBtnFormat_.Get() : uiTextFormat_.Get();
     renderTarget_->DrawTextW(
         btn.label.c_str(),
@@ -2078,14 +2869,25 @@ void WaveformWindow::DrawToolbarBars(const LayoutMetrics& layout) {
                 ? L"Mono"
                 : (audioBuffer_->channels == 2 ? L"Stereo" : std::format(L"{}ch", audioBuffer_->channels));
 
-            const std::wstring specStr = std::format(
-                L"{}  |  {:.1f} kHz  |  {}  |  Peak {:+.1f} dBFS",
-                audioBuffer_->formatLabel,
-                kHz,
-                chLabel,
-                audioBuffer_->peakDbfs);
+            std::wstring specStr;
+            if ((layout.specTextRect.right - layout.specTextRect.left) >= 340.0f) {
+                specStr = std::format(
+                    L"{} | {:.1f}kHz | {} | {:.1f} LUFS | {:+.1f} dBTP",
+                    audioBuffer_->formatLabel,
+                    kHz,
+                    chLabel,
+                    loudnessStats_.integratedLufs,
+                    loudnessStats_.truePeakDbtp);
+            } else {
+                specStr = std::format(
+                    L"{} | {:.1f}kHz | {} | {:+.1f} dBFS",
+                    audioBuffer_->formatLabel,
+                    kHz,
+                    chLabel,
+                    audioBuffer_->peakDbfs);
+            }
 
-            brush_->SetColor(audioBuffer_->peakLinear >= 0.999f ? theme_.clipWarning : theme_.textSecondary);
+            brush_->SetColor(loudnessStats_.clipped ? theme_.clipWarning : theme_.textSecondary);
             renderTarget_->DrawTextW(
                 specStr.c_str(),
                 static_cast<UINT32>(specStr.size()),
@@ -2171,84 +2973,105 @@ void WaveformWindow::DrawWaveform(const LayoutMetrics& layout) {
 
     renderTarget_->PushAxisAlignedClip(canvas, D2D1_ANTIALIAS_MODE_ALIASED);
 
-    const uint32_t displayChannels = std::min<uint32_t>(audioBuffer_->channels, 2u);
-    const float laneHeight = canvasH / static_cast<float>(displayChannels);
-    const int columnCount = std::max(1, static_cast<int>(std::ceil(canvasW)));
-    const double framesPerCol = (viewEndFrame_ - viewStartFrame_) / static_cast<double>(columnCount);
-
-    for (uint32_t ch = 0; ch < displayChannels; ++ch) {
-        const float laneTop = canvas.top + laneHeight * static_cast<float>(ch);
-        const float laneBottom = laneTop + laneHeight;
-        const float midY = 0.5f * (laneTop + laneBottom);
-        const float halfAmp = 0.45f * laneHeight;
-
-        if (ch > 0) {
-            brush_->SetColor(theme_.border);
-            renderTarget_->DrawLine(
-                D2D1::Point2F(canvas.left, laneTop),
-                D2D1::Point2F(canvas.right, laneTop),
-                brush_.Get(),
-                1.0f);
-        }
-
-        brush_->SetColor(theme_.centerLine);
-        renderTarget_->DrawLine(
-            D2D1::Point2F(canvas.left, midY),
-            D2D1::Point2F(canvas.right, midY),
-            brush_.Get(),
-            1.0f);
-
-        for (int col = 0; col < columnCount; ++col) {
-            const uint64_t f0 = static_cast<uint64_t>(std::max(0.0, viewStartFrame_ + col * framesPerCol));
-            const uint64_t f1 = std::max<uint64_t>(
-                f0 + 1,
-                static_cast<uint64_t>(std::ceil(viewStartFrame_ + (col + 1) * framesPerCol)));
-
-            if (f0 >= audioBuffer_->frameCount) {
-                break;
+    // Optional STFT spectrogram heatmap overlay (1 = behind waveform, 2 = spectrogram only)
+    if (settings_.specDisplayMode == 1 || settings_.specDisplayMode == 2) {
+        EnsureSpectrogramBitmap();
+        if (spectrogramBitmap_ && audioBuffer_->frameCount > 0) {
+            const D2D1_SIZE_F bmpSize = spectrogramBitmap_->GetSize();
+            const double totalF = static_cast<double>(audioBuffer_->frameCount);
+            const float srcLeft = static_cast<float>(std::clamp(viewStartFrame_ / totalF, 0.0, 1.0)) * bmpSize.width;
+            const float srcRight = static_cast<float>(std::clamp(viewEndFrame_ / totalF, 0.0, 1.0)) * bmpSize.width;
+            if (srcRight > srcLeft + 0.01f) {
+                renderTarget_->DrawBitmap(
+                    spectrogramBitmap_.Get(),
+                    canvas,
+                    (settings_.specDisplayMode == 2) ? 1.0f : 0.78f,
+                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                    D2D1::RectF(srcLeft, 0.0f, srcRight, bmpSize.height));
             }
+        }
+    }
 
-            const ableton_core::PeakBin bin = audioBuffer_->pyramid.QueryRange(
-                audioBuffer_->samples,
-                ch,
-                f0,
-                std::min<uint64_t>(f1, audioBuffer_->frameCount));
+    if (settings_.specDisplayMode != 2) {
+        const uint32_t displayChannels = std::min<uint32_t>(audioBuffer_->channels, 2u);
+        const float laneHeight = canvasH / static_cast<float>(displayChannels);
+        const int columnCount = std::max(1, static_cast<int>(std::ceil(canvasW)));
+        const double framesPerCol = (viewEndFrame_ - viewStartFrame_) / static_cast<double>(columnCount);
 
-            const float x = canvas.left + static_cast<float>(col) + 0.5f;
+        for (uint32_t ch = 0; ch < displayChannels; ++ch) {
+            const float laneTop = canvas.top + laneHeight * static_cast<float>(ch);
+            const float laneBottom = laneTop + laneHeight;
+            const float midY = 0.5f * (laneTop + laneBottom);
+            const float halfAmp = 0.45f * laneHeight;
 
-            const float yTop = midY - std::clamp(bin.maxVal, -1.0f, 1.0f) * halfAmp;
-            const float yBot = midY - std::clamp(bin.minVal, -1.0f, 1.0f) * halfAmp;
-            const float clampedTop = std::min(yTop, midY - 0.5f);
-            const float clampedBot = std::max(yBot, midY + 0.5f);
-
-            brush_->SetColor(theme_.wavePeak);
-            renderTarget_->DrawLine(
-                D2D1::Point2F(x, clampedTop),
-                D2D1::Point2F(x, clampedBot),
-                brush_.Get(),
-                1.0f);
-
-            const float rmsH = std::clamp(bin.rms, 0.0f, 1.0f) * halfAmp;
-            if (rmsH > 0.75f) {
-                brush_->SetColor(theme_.waveRms);
+            if (ch > 0) {
+                brush_->SetColor(theme_.border);
                 renderTarget_->DrawLine(
-                    D2D1::Point2F(x, midY - rmsH),
-                    D2D1::Point2F(x, midY + rmsH),
+                    D2D1::Point2F(canvas.left, laneTop),
+                    D2D1::Point2F(canvas.right, laneTop),
                     brush_.Get(),
                     1.0f);
             }
-        }
 
-        if (displayChannels == 2) {
-            const wchar_t* chTag = (ch == 0) ? L"L" : L"R";
-            brush_->SetColor(theme_.textSecondary);
-            monoTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-            renderTarget_->DrawTextW(
-                chTag,
-                1,
-                monoTextFormat_.Get(),
-                D2D1::RectF(canvas.left + 6.0f, laneTop + 3.0f, canvas.left + 24.0f, laneTop + 19.0f),
-                brush_.Get());
+            brush_->SetColor(theme_.centerLine);
+            renderTarget_->DrawLine(
+                D2D1::Point2F(canvas.left, midY),
+                D2D1::Point2F(canvas.right, midY),
+                brush_.Get(),
+                1.0f);
+
+            for (int col = 0; col < columnCount; ++col) {
+                const uint64_t f0 = static_cast<uint64_t>(std::max(0.0, viewStartFrame_ + col * framesPerCol));
+                const uint64_t f1 = std::max<uint64_t>(
+                    f0 + 1,
+                    static_cast<uint64_t>(std::ceil(viewStartFrame_ + (col + 1) * framesPerCol)));
+
+                if (f0 >= audioBuffer_->frameCount) {
+                    break;
+                }
+
+                const ableton_core::PeakBin bin = audioBuffer_->pyramid.QueryRange(
+                    audioBuffer_->samples,
+                    ch,
+                    f0,
+                    std::min<uint64_t>(f1, audioBuffer_->frameCount));
+
+                const float x = canvas.left + static_cast<float>(col) + 0.5f;
+
+                const float yTop = midY - std::clamp(bin.maxVal, -1.0f, 1.0f) * halfAmp;
+                const float yBot = midY - std::clamp(bin.minVal, -1.0f, 1.0f) * halfAmp;
+                const float clampedTop = std::min(yTop, midY - 0.5f);
+                const float clampedBot = std::max(yBot, midY + 0.5f);
+
+                brush_->SetColor(theme_.wavePeak);
+                renderTarget_->DrawLine(
+                    D2D1::Point2F(x, clampedTop),
+                    D2D1::Point2F(x, clampedBot),
+                    brush_.Get(),
+                    1.0f);
+
+                const float rmsH = std::clamp(bin.rms, 0.0f, 1.0f) * halfAmp;
+                if (rmsH > 0.75f) {
+                    brush_->SetColor(theme_.waveRms);
+                    renderTarget_->DrawLine(
+                        D2D1::Point2F(x, midY - rmsH),
+                        D2D1::Point2F(x, midY + rmsH),
+                        brush_.Get(),
+                        1.0f);
+                }
+            }
+
+            if (displayChannels == 2) {
+                const wchar_t* chTag = (ch == 0) ? L"L" : L"R";
+                brush_->SetColor(theme_.textSecondary);
+                monoTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                renderTarget_->DrawTextW(
+                    chTag,
+                    1,
+                    monoTextFormat_.Get(),
+                    D2D1::RectF(canvas.left + 6.0f, laneTop + 3.0f, canvas.left + 24.0f, laneTop + 19.0f),
+                    brush_.Get());
+            }
         }
     }
 
@@ -2428,13 +3251,22 @@ void WaveformWindow::DrawInfoBadgeAndPopup(const LayoutMetrics& layout) {
         D2D1_COLOR_F color;
     };
 
-    const std::wstring peakLine = std::format(L"Peak: {:+.1f} dBFS", buf.peakDbfs);
+    const std::wstring peakLine = std::format(
+        L"Peak {:+.1f} dB  |  TP {:+.1f} dBTP",
+        buf.peakDbfs,
+        loudnessStats_.truePeakDbtp);
+    const std::wstring loudLine = std::format(
+        L"LUFS {:.1f}  |  RMS {:.1f} dBFS",
+        loudnessStats_.integratedLufs,
+        loudnessStats_.rmsDbfs);
+    const bool isClipping = loudnessStats_.clipped || player_.HasOutputClipped();
     const InfoRow rows[] = {
         {buf.fileName, theme_.textPrimary},
         {std::format(L"{}  |  {:.1f} kHz  |  {}", buf.formatLabel, kHz, chLabel), theme_.textSecondary},
         {bitrateLine, theme_.textSecondary},
         {std::format(L"Length: {}  ({} smp)", FormatTimecode(buf.durationSeconds), buf.frameCount), theme_.textSecondary},
-        {peakLine, buf.peakLinear >= 0.999f ? theme_.clipWarning : theme_.textPrimary},
+        {loudLine, theme_.textSecondary},
+        {peakLine, isClipping ? theme_.clipWarning : theme_.textPrimary},
         {markerLine, buf.markers.empty() ? theme_.textSecondary : theme_.marker}
     };
 
@@ -2442,7 +3274,7 @@ void WaveformWindow::DrawInfoBadgeAndPopup(const LayoutMetrics& layout) {
     constexpr float kPadX = 10.0f;
     constexpr float kPadY = 8.0f;
     const float maxCardW = std::max(140.0f, layout.clientRect.right - 16.0f);
-    const float cardW = std::min(maxCardW, 248.0f);
+    const float cardW = std::min(maxCardW, 256.0f);
     const float cardH = kPadY * 2.0f + static_cast<float>(std::size(rows)) * kRowH;
 
     const float right = std::min(layout.infoBadgeRect.right, layout.clientRect.right - 6.0f);
@@ -2510,12 +3342,15 @@ void WaveformWindow::DrawAlsXRayView() {
     brush_->SetColor(theme_.border);
     renderTarget_->DrawLine(D2D1::Point2F(0.0f, headerH - 0.5f), D2D1::Point2F(w, headerH - 0.5f), brush_.Get(), 1.0f);
 
+    const auto headerBtns = ComputeAlsHeaderButtons(w);
+    const float textRightLimit = headerBtns.empty() ? (w - pad) : (headerBtns.back().rect.left - 10.0f);
+
     brush_->SetColor(theme_.textPrimary);
     renderTarget_->DrawTextW(
         info.fileName.c_str(),
         static_cast<UINT32>(info.fileName.size()),
         headingTextFormat_.Get(),
-        D2D1::RectF(pad, 10.0f, w - pad, 34.0f),
+        D2D1::RectF(pad, 10.0f, std::max(pad + 40.0f, textRightLimit), 34.0f),
         brush_.Get());
 
     const std::wstring verLine = info.liveVersion.empty() ? L"Ableton Live Set (.als)" : info.liveVersion;
@@ -2525,8 +3360,12 @@ void WaveformWindow::DrawAlsXRayView() {
         verLine.c_str(),
         static_cast<UINT32>(verLine.size()),
         leftBodyFormat_.Get(),
-        D2D1::RectF(pad, 31.0f, w - pad, 50.0f),
+        D2D1::RectF(pad, 31.0f, std::max(pad + 40.0f, textRightLimit), 50.0f),
         brush_.Get());
+
+    for (const auto& btn : headerBtns) {
+        DrawButton(btn);
+    }
 
     // Scrollable body
     const D2D1_RECT_F bodyClip = D2D1::RectF(0.0f, headerH, w, h);
@@ -2681,55 +3520,139 @@ void WaveformWindow::DrawAlsXRayView() {
 }
 
 D2D1_RECT_F WaveformWindow::ComputeSettingsPopoverRect(const LayoutMetrics& layout) const noexcept {
-    constexpr float kPopW = 240.0f;
-    constexpr float kRowH = 26.0f;
-    constexpr float kPopH = kRowH * 4.0f + 12.0f;
+    constexpr float kPopW = 296.0f;
+    const float kPopH = (settingsTab_ == SettingsTab::General) ? 202.0f : 238.0f;
     const float w = layout.clientRect.right;
-    const float right = std::max(kPopW + 8.0f, w - 8.0f);
-    const float left = std::max(8.0f, right - kPopW);
+    const float right = std::max(std::min(kPopW, w - 8.0f) + 8.0f, w - 8.0f);
+    const float left = std::max(8.0f, right - std::min(kPopW, std::max(220.0f, w - 16.0f)));
     const float top = layout.transportBarRect.bottom + 2.0f;
-    return D2D1::RectF(left, top, right, top + kPopH);
+    const float maxBottom = std::max(top + 100.0f, layout.clientRect.bottom - 6.0f);
+    return D2D1::RectF(left, top, right, std::min(top + kPopH, maxBottom));
 }
 
-WaveformWindow::SettingsItem WaveformWindow::HitTestSettingsItem(
+std::vector<WaveformWindow::SettingsHitZone> WaveformWindow::BuildSettingsHitZones(const D2D1_RECT_F& pop) const {
+    std::vector<SettingsHitZone> zones;
+    const float midX = 0.5f * (pop.left + pop.right);
+    const float tabTop = pop.top + 6.0f;
+    const float tabBot = tabTop + 22.0f;
+    zones.push_back({SettingsHitId::TabGeneral, D2D1::RectF(pop.left + 6.0f, tabTop, midX - 2.0f, tabBot)});
+    zones.push_back({SettingsHitId::TabColors,  D2D1::RectF(midX + 2.0f, tabTop, pop.right - 6.0f, tabBot)});
+
+    float y = tabBot + 6.0f;
+    constexpr float kRowH = 24.0f;
+    constexpr float kStepY = 26.0f;
+
+    if (settingsTab_ == SettingsTab::General) {
+        const SettingsHitId ids[] = {
+            SettingsHitId::ToggleTooltips,
+            SettingsHitId::ToggleShortcutHints,
+            SettingsHitId::ToggleDefaultSnap,
+            SettingsHitId::ToggleDragFades,
+            SettingsHitId::ToggleLoudnessMatch,
+            SettingsHitId::CycleThemeMode
+        };
+        for (SettingsHitId id : ids) {
+            zones.push_back({id, D2D1::RectF(pop.left + 6.0f, y, pop.right - 6.0f, y + kRowH)});
+            y += kStepY;
+        }
+    } else {
+        const SettingsHitId dspIds[] = {
+            SettingsHitId::CycleNormTarget,
+            SettingsHitId::CycleStripThresh,
+            SettingsHitId::CycleStripPad,
+            SettingsHitId::CycleFadeMs
+        };
+        for (SettingsHitId id : dspIds) {
+            zones.push_back({id, D2D1::RectF(pop.left + 6.0f, y, pop.right - 6.0f, y + 22.0f)});
+            y += 24.0f;
+        }
+        y += 6.0f;
+
+        // Primary color row: 4 preset swatches + Pick button
+        const float swatchY = y + 3.0f;
+        constexpr float kSwatch = 16.0f;
+        float sx = pop.left + 114.0f;
+        for (int i = 0; i < 4; ++i) {
+            zones.push_back({
+                static_cast<SettingsHitId>(static_cast<int>(SettingsHitId::PresetPrimary0) + i),
+                D2D1::RectF(sx, swatchY, sx + kSwatch, swatchY + kSwatch)
+            });
+            sx += kSwatch + 5.0f;
+        }
+        zones.push_back({SettingsHitId::PickPrimaryColor, D2D1::RectF(pop.right - 56.0f, y + 1.0f, pop.right - 8.0f, y + 21.0f)});
+        y += 26.0f;
+
+        // Secondary color row: 4 preset swatches + Pick button
+        const float swatchY2 = y + 3.0f;
+        sx = pop.left + 114.0f;
+        for (int i = 0; i < 4; ++i) {
+            zones.push_back({
+                static_cast<SettingsHitId>(static_cast<int>(SettingsHitId::PresetSecondary0) + i),
+                D2D1::RectF(sx, swatchY2, sx + kSwatch, swatchY2 + kSwatch)
+            });
+            sx += kSwatch + 5.0f;
+        }
+        zones.push_back({SettingsHitId::PickSecondaryColor, D2D1::RectF(pop.right - 56.0f, y + 1.0f, pop.right - 8.0f, y + 21.0f)});
+        y += 28.0f;
+
+        // Reset colors button
+        zones.push_back({SettingsHitId::ResetColors, D2D1::RectF(pop.left + 8.0f, y, pop.right - 8.0f, y + 22.0f)});
+    }
+    return zones;
+}
+
+WaveformWindow::SettingsHitId WaveformWindow::HitTestSettings(
     float dipX,
     float dipY,
-    const D2D1_RECT_F& popoverRect) const noexcept {
-    if (!PointInRect(dipX, dipY, popoverRect)) {
-        return SettingsItem::None;
+    const D2D1_RECT_F& popRect) const {
+    if (!PointInRect(dipX, dipY, popRect)) {
+        return SettingsHitId::None;
     }
-    const float relY = dipY - (popoverRect.top + 6.0f);
-    if (relY < 0.0f) {
-        return SettingsItem::None;
+    for (const auto& z : BuildSettingsHitZones(popRect)) {
+        if (PointInRect(dipX, dipY, z.rect)) {
+            return z.id;
+        }
     }
-    const int idx = static_cast<int>(relY / 26.0f);
-    switch (idx) {
-        case 0: return SettingsItem::ToggleTooltips;
-        case 1: return SettingsItem::ToggleDefaultSnap;
-        case 2: return SettingsItem::ToggleDragFades;
-        case 3: return SettingsItem::ToggleNormTarget;
-        default: return SettingsItem::None;
-    }
+    return SettingsHitId::None;
 }
 
 std::wstring WaveformWindow::GetTooltipTextForButton(ButtonId id) const {
+    auto tip = [this](std::wstring_view desc, std::wstring_view shortcut = {}) -> std::wstring {
+        if (settings_.showShortcutHints && !shortcut.empty()) {
+            return std::wstring(desc) + L" (" + std::wstring(shortcut) + L")";
+        }
+        return std::wstring(desc);
+    };
+
     switch (id) {
         case ButtonId::Play:
-            return L"Play / Pause audition (Space) — WASAPI Shared Mode";
+            return tip(L"Play / Pause WASAPI audition", L"Space");
         case ButtonId::Loop:
-            return L"Loop playback (L) — loops selected region if active";
+            return tip(L"Loop playback or selected region", L"L");
         case ButtonId::Snap:
-            return L"Snap selection boundaries to zero crossings (Z)";
+            return tip(L"Snap selection & markers to zero crossings", L"Z");
+        case ButtonId::SpecToggle:
+            return L"Cycle view: Waveform / Overlay / Spectrogram heatmap";
+        case ButtonId::PitchBadge:
+            return L"Varispeed pitch: L-click +1st, R-click -1st, Shift+click reset, Wheel ±1st";
+        case ButtonId::LoudnessMatch:
+            return L"Toggle loudness-matched audition (-14 LUFS target, peak-safe)";
+        case ButtonId::ClipBadge:
+            return L"Peak or True-Peak clipped (>= 0 dB) — click to clear hold";
         case ButtonId::DragToLive:
-            return L"Hold & drag to Ableton Live 12 (or Alt+Drag selection)";
+            return tip(L"Hold & drag to Ableton Live 12", L"or Alt+Drag selection");
         case ButtonId::DspTrim:
-            return L"Crop waveform to the highlighted selection";
+            return L"Crop waveform to highlighted selection";
         case ButtonId::DspStrip:
-            return L"Strip leading & trailing silence (-48 dBFS, 5 ms pad)";
+            return std::format(
+                L"Strip silence ({:.0f} dBFS, {:.0f} ms pad)",
+                settings_.stripSilenceThresholdDbfs,
+                settings_.stripSilencePadMs);
         case ButtonId::DspNormalize:
             return std::format(
-                L"Normalize peak to {:+.1f} dBFS (Shift / Right-Click = -3.0 dB)",
-                settings_.normalizeTargetDbfs);
+                L"Normalize peak to {:+.1f} dBFS{}",
+                settings_.normalizeTargetDbfs,
+                settings_.showShortcutHints ? L" (Shift/R-click = -3 dB)" : L"");
         case ButtonId::DspDcOffset:
             return L"Remove per-channel DC offset";
         case ButtonId::DspSplitLR:
@@ -2739,17 +3662,19 @@ std::wstring WaveformWindow::GetTooltipTextForButton(ButtonId id) const {
         case ButtonId::DspReverse:
             return L"Reverse selection (or full file)";
         case ButtonId::DspMicroFade:
-            return L"Apply 3 ms raised-cosine micro-fades";
+            return std::format(L"Apply {:.1f} ms raised-cosine micro-fades", settings_.defaultFadeMs);
         case ButtonId::MarkerAdd:
-            return L"Add marker at playhead (M) — drag flag to move";
+            return tip(L"Add marker at playhead — drag flag to move, dbl-click to rename", L"M");
         case ButtonId::MarkerDel:
-            return L"Delete selected marker (Del or right-click flag)";
+            return tip(L"Delete selected marker", L"Del or R-click flag");
+        case ButtonId::MarkerSplit:
+            return tip(L"Export numbered WAV slices split at markers", L"Ctrl+Shift+M");
         case ButtonId::Undo:
-            return L"Undo last edit (Ctrl+Z)";
+            return tip(L"Undo last edit", L"Ctrl+Z");
         case ButtonId::Save:
-            return L"Atomic 24-bit WAV save (Ctrl+S)";
+            return tip(L"Atomic 24-bit WAV save (embeds cue markers)", L"Ctrl+S");
         case ButtonId::Settings:
-            return L"Viewer settings (toggle tooltips, snap, norm target)";
+            return L"Settings: tooltips, theme, DSP defaults & waveform colors";
         default:
             return {};
     }
@@ -2764,39 +3689,104 @@ void WaveformWindow::DrawSettingsPopover(const LayoutMetrics& layout) {
     brush_->SetColor(theme_.accent);
     renderTarget_->DrawRoundedRectangle(rr, brush_.Get(), 1.25f);
 
-    struct RowDef {
-        SettingsItem id;
-        std::wstring label;
+    const auto zones = BuildSettingsHitZones(pop);
+    auto findZone = [&zones](SettingsHitId id) -> D2D1_RECT_F {
+        for (const auto& z : zones) {
+            if (z.id == id) return z.rect;
+        }
+        return D2D1::RectF(0, 0, 0, 0);
     };
-    const RowDef rows[] = {
-        {SettingsItem::ToggleTooltips,
-         std::wstring(settings_.showTooltips ? L"[✓] " : L"[  ] ") + L"Show button tooltips"},
-        {SettingsItem::ToggleDefaultSnap,
-         std::wstring(settings_.snapZeroCrossing ? L"[✓] " : L"[  ] ") + L"Default zero-crossing snap"},
-        {SettingsItem::ToggleDragFades,
-         std::wstring(settings_.microFadesOnDrag ? L"[✓] " : L"[  ] ") + L"Micro-fades on Drag -> Live"},
-        {SettingsItem::ToggleNormTarget,
-         std::format(L"Norm target: {:+.1f} dBFS  (click)", settings_.normalizeTargetDbfs)}
+
+    // Header tabs
+    auto drawTab = [&](SettingsHitId id, const wchar_t* label, bool active) {
+        const D2D1_RECT_F r = findZone(id);
+        const D2D1_ROUNDED_RECT tr = D2D1::RoundedRect(r, 4.0f, 4.0f);
+        brush_->SetColor(active ? theme_.buttonActive : (hoveredSettingsItem_ == id ? theme_.buttonHover : theme_.buttonBg));
+        renderTarget_->FillRoundedRectangle(tr, brush_.Get());
+        brush_->SetColor(active ? D2D1::ColorF(D2D1::ColorF::White) : theme_.textPrimary);
+        smallBtnFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        renderTarget_->DrawTextW(label, static_cast<UINT32>(std::wcslen(label)), smallBtnFormat_.Get(), r, brush_.Get());
     };
+    drawTab(SettingsHitId::TabGeneral, L"General", settingsTab_ == SettingsTab::General);
+    drawTab(SettingsHitId::TabColors, L"DSP & Colors", settingsTab_ == SettingsTab::ColorsAndDsp);
 
     leftBodyFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     leftBodyFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
 
-    for (size_t i = 0; i < 4; ++i) {
-        const float rowTop = pop.top + 6.0f + static_cast<float>(i) * 26.0f;
-        const D2D1_RECT_F rowRect = D2D1::RectF(pop.left + 4.0f, rowTop, pop.right - 4.0f, rowTop + 24.0f);
-        if (hoveredSettingsItem_ == rows[i].id) {
+    auto drawRow = [&](SettingsHitId id, const std::wstring& label) {
+        const D2D1_RECT_F r = findZone(id);
+        if (hoveredSettingsItem_ == id) {
             brush_->SetColor(theme_.buttonHover);
-            renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(rowRect, 4.0f, 4.0f), brush_.Get());
+            renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(r, 4.0f, 4.0f), brush_.Get());
         }
         brush_->SetColor(theme_.textPrimary);
         renderTarget_->DrawTextW(
-            rows[i].label.c_str(),
-            static_cast<UINT32>(rows[i].label.size()),
+            label.c_str(),
+            static_cast<UINT32>(label.size()),
             leftBodyFormat_.Get(),
-            D2D1::RectF(rowRect.left + 8.0f, rowRect.top, rowRect.right - 6.0f, rowRect.bottom),
+            D2D1::RectF(r.left + 6.0f, r.top, r.right - 6.0f, r.bottom),
             brush_.Get());
+    };
+
+    if (settingsTab_ == SettingsTab::General) {
+        const wchar_t* themeStr = (settings_.themeMode == 1) ? L"Dark" : (settings_.themeMode == 2 ? L"Light" : L"Auto");
+        drawRow(SettingsHitId::ToggleTooltips,      std::wstring(settings_.showTooltips ? L"[✓] " : L"[  ] ") + L"Show button tooltips");
+        drawRow(SettingsHitId::ToggleShortcutHints, std::wstring(settings_.showShortcutHints ? L"[✓] " : L"[  ] ") + L"Show shortcut hints");
+        drawRow(SettingsHitId::ToggleDefaultSnap,   std::wstring(settings_.snapZeroCrossing ? L"[✓] " : L"[  ] ") + L"Default zero-crossing snap");
+        drawRow(SettingsHitId::ToggleDragFades,     std::wstring(settings_.microFadesOnDrag ? L"[✓] " : L"[  ] ") + L"Micro-fades on Drag -> Live");
+        drawRow(SettingsHitId::ToggleLoudnessMatch, std::wstring(settings_.loudnessMatchEnabled ? L"[✓] " : L"[  ] ") + L"Loudness match (-14 LUFS)");
+        drawRow(SettingsHitId::CycleThemeMode,      std::format(L"Theme: {}  (click to cycle)", themeStr));
+    } else {
+        drawRow(SettingsHitId::CycleNormTarget,  std::format(L"Normalize target: {:+.1f} dBFS", settings_.normalizeTargetDbfs));
+        drawRow(SettingsHitId::CycleStripThresh, std::format(L"Strip silence: {:.0f} dBFS", settings_.stripSilenceThresholdDbfs));
+        drawRow(SettingsHitId::CycleStripPad,    std::format(L"Strip pad margin: {:.0f} ms", settings_.stripSilencePadMs));
+        drawRow(SettingsHitId::CycleFadeMs,      std::format(L"Default fade length: {:.1f} ms", settings_.defaultFadeMs));
+
+        auto drawColorRow = [&](const wchar_t* label, const D2D1_COLOR_F& activeColor, SettingsHitId presetBase,
+                                const std::array<uint32_t, 4>& presets, SettingsHitId pickId) {
+            const D2D1_RECT_F pickR = findZone(pickId);
+            const D2D1_RECT_F labelR = D2D1::RectF(pop.left + 12.0f, pickR.top, pop.left + 110.0f, pickR.bottom);
+            brush_->SetColor(theme_.textPrimary);
+            renderTarget_->DrawTextW(label, static_cast<UINT32>(std::wcslen(label)), smallBtnFormat_.Get(), labelR, brush_.Get());
+
+            for (int i = 0; i < 4; ++i) {
+                const auto pId = static_cast<SettingsHitId>(static_cast<int>(presetBase) + i);
+                const D2D1_RECT_F sr = findZone(pId);
+                const D2D1_ROUNDED_RECT srr = D2D1::RoundedRect(sr, 3.0f, 3.0f);
+                brush_->SetColor(RgbHex(presets[static_cast<size_t>(i)]));
+                renderTarget_->FillRoundedRectangle(srr, brush_.Get());
+                brush_->SetColor(hoveredSettingsItem_ == pId ? D2D1::ColorF(D2D1::ColorF::White) : theme_.border);
+                renderTarget_->DrawRoundedRectangle(srr, brush_.Get(), hoveredSettingsItem_ == pId ? 1.5f : 1.0f);
+            }
+
+            // Pick... button tinted with a subtle swatch indicator
+            const D2D1_ROUNDED_RECT prr = D2D1::RoundedRect(pickR, 4.0f, 4.0f);
+            brush_->SetColor(hoveredSettingsItem_ == pickId ? theme_.buttonHover : theme_.buttonBg);
+            renderTarget_->FillRoundedRectangle(prr, brush_.Get());
+            brush_->SetColor(activeColor);
+            renderTarget_->DrawRoundedRectangle(prr, brush_.Get(), 1.25f);
+            brush_->SetColor(theme_.textPrimary);
+            smallBtnFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            renderTarget_->DrawTextW(L"Pick...", 7, smallBtnFormat_.Get(), pickR, brush_.Get());
+        };
+
+        smallBtnFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        const std::wstring primLbl = L"Peak " + FormatD2dColorHex(theme_.wavePeak);
+        const std::wstring secLbl = L"RMS  " + FormatD2dColorHex(theme_.waveRms);
+        drawColorRow(primLbl.c_str(), theme_.wavePeak, SettingsHitId::PresetPrimary0, kPrimaryColorPresets, SettingsHitId::PickPrimaryColor);
+        smallBtnFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        drawColorRow(secLbl.c_str(), theme_.waveRms, SettingsHitId::PresetSecondary0, kSecondaryColorPresets, SettingsHitId::PickSecondaryColor);
+
+        // Reset button
+        const D2D1_RECT_F resetR = findZone(SettingsHitId::ResetColors);
+        const D2D1_ROUNDED_RECT rrr = D2D1::RoundedRect(resetR, 4.0f, 4.0f);
+        brush_->SetColor(hoveredSettingsItem_ == SettingsHitId::ResetColors ? theme_.buttonHover : theme_.buttonBg);
+        renderTarget_->FillRoundedRectangle(rrr, brush_.Get());
+        brush_->SetColor(theme_.textSecondary);
+        smallBtnFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        renderTarget_->DrawTextW(L"Reset Waveform Colors", 21, smallBtnFormat_.Get(), resetR, brush_.Get());
     }
+
     leftBodyFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
 }
 

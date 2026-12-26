@@ -59,12 +59,14 @@ add_library(ableton_core STATIC
     core/include/ableton_core/audio_analysis.h
     core/include/ableton_core/silence_slicer.h
     core/include/ableton_core/cache_db.h
+    core/include/ableton_core/spectrogram.h
     core/src/audio_loader.cpp
     core/src/audio_dsp.cpp
     core/src/als_parser.cpp
     core/src/audio_analysis.cpp
     core/src/silence_slicer.cpp
     core/src/cache_db.cpp
+    core/src/spectrogram.cpp
 )
 target_include_directories(ableton_core
     PUBLIC
@@ -109,6 +111,7 @@ target_link_libraries(viewer_ui
         mmdevapi.lib
         avrt.lib
         uxtheme.lib
+        comdlg32.lib
         shell32.lib
         user32.lib
         gdi32.lib

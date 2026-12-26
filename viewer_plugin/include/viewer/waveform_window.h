@@ -3,6 +3,7 @@
 #include "ableton_core/als_parser.h"
 #include "ableton_core/audio_buffer.h"
 #include "ableton_core/audio_dsp.h"
+#include "ableton_core/spectrogram.h"
 #include "viewer/settings.h"
 #include "viewer/theme.h"
 #include "viewer/wasapi_player.h"
@@ -12,6 +13,7 @@
 #include <dwrite.h>
 #include <wrl/client.h>
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -25,8 +27,9 @@
 namespace viewer {
 
 // Hardware-accelerated Direct2D / DirectWrite child HWND hosting an interactive zoomable
-// waveform display, zero-crossing region selection, OLE drag-and-drop to Ableton Live 12,
-// quick DSP actions, and Shared-Mode WASAPI transport controls.
+// waveform display, STFT spectrogram overlay, zero-crossing region selection, interactive
+// cue markers (rename/move/delete/split), OLE drag-and-drop to Ableton Live 12,
+// quick DSP actions, .als X-Ray actions, and Shared-Mode WASAPI transport controls.
 class WaveformWindow {
 public:
     using CustomMessageHook = std::function<bool(
@@ -83,6 +86,10 @@ private:
         Play,
         Loop,
         Snap,
+        SpecToggle,
+        PitchBadge,
+        LoudnessMatch,
+        ClipBadge,
         DragToLive,
         DspTrim,
         DspStrip,
@@ -94,18 +101,47 @@ private:
         DspMicroFade,
         MarkerAdd,
         MarkerDel,
+        MarkerSplit,
         Undo,
         Save,
         Settings,
-        InfoBadge
+        InfoBadge,
+        AlsOpenLive,
+        AlsMissingDir,
+        AlsCopyList,
+        AlsSaveTxt
     };
 
-    enum class SettingsItem {
+    enum class SettingsTab {
+        General = 0,
+        ColorsAndDsp = 1
+    };
+
+    enum class SettingsHitId {
         None,
+        TabGeneral,
+        TabColors,
         ToggleTooltips,
+        ToggleShortcutHints,
         ToggleDefaultSnap,
         ToggleDragFades,
-        ToggleNormTarget
+        ToggleLoudnessMatch,
+        CycleThemeMode,
+        CycleNormTarget,
+        CycleStripThresh,
+        CycleStripPad,
+        CycleFadeMs,
+        PickPrimaryColor,
+        PickSecondaryColor,
+        ResetColors,
+        PresetPrimary0,
+        PresetPrimary1,
+        PresetPrimary2,
+        PresetPrimary3,
+        PresetSecondary0,
+        PresetSecondary1,
+        PresetSecondary2,
+        PresetSecondary3
     };
 
     enum class PointerMode {
@@ -127,12 +163,19 @@ private:
         bool enabled = true;
         bool isDragPill = false;
         bool isAccentAction = false;
+        bool isAlert = false;
+    };
+
+    struct SettingsHitZone {
+        SettingsHitId id = SettingsHitId::None;
+        D2D1_RECT_F rect{};
     };
 
     struct PendingLoadDelivery {
         uint64_t generation = 0;
         ViewMode mode = ViewMode::Audio;
         ableton_core::AudioLoadResult audioResult;
+        ableton_core::BufferLoudnessStats loudnessStats{};
         ableton_core::AlsLoadResult alsResult;
     };
 
@@ -151,6 +194,7 @@ private:
     };
 
     static LRESULT CALLBACK StaticWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
+    static LRESULT CALLBACK RenameEditSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
     LRESULT HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam);
 
     // Direct2D / DirectWrite lifecycle
@@ -158,23 +202,33 @@ private:
     HRESULT EnsureDeviceResources();
     void DiscardDeviceResources() noexcept;
     void UpdateDpi(UINT newDpi) noexcept;
+    void ApplyCurrentTheme() noexcept;
+
+    // Spectrogram bitmap cache
+    void InvalidateSpectrogram() noexcept;
+    void EnsureSpectrogramBitmap();
 
     // Layout & hit testing
     [[nodiscard]] LayoutMetrics ComputeLayout() const;
+    [[nodiscard]] std::vector<ToolbarButton> ComputeAlsHeaderButtons(float widthDip) const;
     [[nodiscard]] ButtonId HitTestButton(float dipX, float dipY, const LayoutMetrics& layout) const noexcept;
     [[nodiscard]] D2D1_RECT_F ComputeSettingsPopoverRect(const LayoutMetrics& layout) const noexcept;
-    [[nodiscard]] SettingsItem HitTestSettingsItem(float dipX, float dipY, const D2D1_RECT_F& popoverRect) const noexcept;
+    [[nodiscard]] std::vector<SettingsHitZone> BuildSettingsHitZones(const D2D1_RECT_F& popRect) const;
+    [[nodiscard]] SettingsHitId HitTestSettings(float dipX, float dipY, const D2D1_RECT_F& popRect) const;
     [[nodiscard]] D2D1_RECT_F ComputeMarkerFlagRect(size_t markerIdx, const LayoutMetrics& layout) const noexcept;
     [[nodiscard]] int HitTestMarker(float dipX, float dipY, const LayoutMetrics& layout) const noexcept;
     [[nodiscard]] std::wstring GetTooltipTextForButton(ButtonId id) const;
     [[nodiscard]] bool IsNearSelectionEdge(float dipX, const D2D1_RECT_F& canvas, bool& outIsStart) const noexcept;
     [[nodiscard]] float PxToDip(int px) const noexcept { return static_cast<float>(px) * 96.0f / dpi_; }
+    [[nodiscard]] int DipToPx(float dip) const noexcept { return static_cast<int>(dip * dpi_ / 96.0f + 0.5f); }
 
     // Selection & viewport math
     [[nodiscard]] bool HasSelection() const noexcept { return hasSelection_ && selEndFrame_ > selStartFrame_; }
     void ClearSelection() noexcept;
     void SetSelectionFrames(uint64_t a, uint64_t b, bool applyZeroCrossingSnap) noexcept;
     void SyncPlayerRegion() noexcept;
+    void SyncAuditionGain() noexcept;
+    void RefreshLoudnessStats();
     void ResetViewRange() noexcept;
     void ZoomAroundDipX(float dipX, double zoomFactor) noexcept;
     void PanByDipDelta(float dipDeltaX) noexcept;
@@ -189,10 +243,21 @@ private:
     void DeleteSelectedMarker();
     void DeleteMarkerAtIndex(size_t idx);
     void MoveMarker(size_t idx, uint64_t newFrame, bool applySnap);
+    void JumpToMarker(bool next);
+    bool SelectAndLoopMarkerSegmentAtFrame(uint64_t frame);
+    void BeginInlineMarkerRename(size_t idx);
+    void CommitInlineMarkerRename(bool cancel);
+    void PerformExportSlicesFromMarkers();
 
-    // DSP, Undo, Save, and OLE Drag-and-Drop
-    void ExecuteButtonAction(ButtonId id, bool shiftHeld);
-    void ExecuteSettingsItem(SettingsItem item);
+    // .als X-Ray actions
+    void ExecuteAlsAction(ButtonId id);
+    [[nodiscard]] std::wstring BuildAlsReportText() const;
+    bool CopyTextToClipboard(std::wstring_view text) const;
+
+    // DSP, Undo, Save, Color Picker, and OLE Drag-and-Drop
+    void ExecuteButtonAction(ButtonId id, bool shiftHeld, bool rightClick = false);
+    void ExecuteSettingsItem(SettingsHitId item);
+    void OpenWaveformColorPicker(bool primary);
     void ApplyDspResult(ableton_core::DspResult result, bool clearSelectionAfter);
     void PerformUndo();
     void PerformSaveAtomic();
@@ -227,10 +292,14 @@ private:
     static constexpr UINT_PTR kTooltipTimerId = 3;
 
     HWND hwnd_ = nullptr;
+    HWND renameEditHwnd_ = nullptr;
+    int renamingMarkerIdx_ = -1;
+    bool renameCommitting_ = false;
     bool compactPreviewMode_ = true;
     CustomMessageHook customHook_;
 
     float dpi_ = 96.0f;
+    bool hostDarkHint_ = true;
     ViewerTheme theme_{};
 
     Microsoft::WRL::ComPtr<ID2D1Factory> d2dFactory_;
@@ -245,16 +314,20 @@ private:
 
     Microsoft::WRL::ComPtr<ID2D1HwndRenderTarget> renderTarget_;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brush_;
+    Microsoft::WRL::ComPtr<ID2D1Bitmap> spectrogramBitmap_;
+    bool spectrogramDirty_ = false;
 
-    // Audio / .als data, undo stack & playback engine
+    // Audio / .als data, loudness stats, undo stack & playback engine
     LoadState loadState_ = LoadState::Empty;
     ViewMode viewMode_ = ViewMode::Audio;
     std::wstring currentPath_;
     std::wstring statusMessage_;
     std::shared_ptr<const ableton_core::AudioBuffer> audioBuffer_;
+    ableton_core::BufferLoudnessStats loudnessStats_{};
     std::shared_ptr<const ableton_core::AlsProjectInfo> alsInfo_;
     float alsScrollDip_ = 0.0f;
     float alsMaxScrollDip_ = 0.0f;
+    ButtonId hoveredAlsBtn_ = ButtonId::None;
     std::vector<std::shared_ptr<const ableton_core::AudioBuffer>> undoStack_;
     bool hasUnsavedEdits_ = false;
     WasapiPlayer player_;
@@ -280,10 +353,12 @@ private:
     // Pointer, tooltip, info popup & settings popover state
     ViewerSettings settings_{};
     bool settingsOpen_ = false;
+    SettingsTab settingsTab_ = SettingsTab::General;
     bool infoPopupOpen_ = false;
-    SettingsItem hoveredSettingsItem_ = SettingsItem::None;
+    SettingsHitId hoveredSettingsItem_ = SettingsHitId::None;
     bool tooltipVisible_ = false;
     ButtonId tooltipButton_ = ButtonId::None;
+    std::array<COLORREF, 16> customPalette_{};
 
     ButtonId hoveredButton_ = ButtonId::None;
     PointerMode pointerMode_ = PointerMode::None;

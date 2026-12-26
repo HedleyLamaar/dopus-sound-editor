@@ -89,6 +89,20 @@ struct SplitStereoResult {
     const AudioBuffer& buf,
     std::wstring_view targetDir = {});
 
+struct MarkerSliceExportResult {
+    bool ok = false;
+    std::vector<std::wstring> exportedPaths;
+    std::wstring errorMessage;
+};
+
+// Splits audio at placed marker positions into numbered 24-bit WAV slices
+// (<stem>_m01_<label>.wav ...) in the same directory as buf.filePath (or targetDir).
+[[nodiscard]] MarkerSliceExportResult ExportSlicesFromMarkers(
+    const AudioBuffer& buf,
+    bool snapZeroCrossings = true,
+    float fadeMs = 2.0f,
+    std::wstring_view targetDir = {});
+
 // Renders a bounce slice into %TEMP%\DOpusAbletonSlices\ ready for OLE DoDragDrop (CF_HDROP)
 // into Ableton Live 12. Returns the full path to the bounced .wav file, or empty on failure.
 [[nodiscard]] std::wstring BounceSelectionToTempWav(

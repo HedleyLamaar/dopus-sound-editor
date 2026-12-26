@@ -10,9 +10,9 @@
 
 function OnInit(initData) {
     initData.name = "Ableton Live 12 Suite";
-    initData.version = "0.4";
+    initData.version = "0.6";
     initData.copyright = "DOpus Ableton Suite";
-    initData.desc = "SQLite-cached BPM, Key/Camelot, LUFS, Peak, Format, .asd status, .als info columns, .asd sidecar sync, and batch silence slicing.";
+    initData.desc = "SQLite-cached BPM, Key/Camelot, LUFS, Peak, Format, .asd status, .als info columns, .asd sidecar sync, batch silence slicing, and Key/BPM smart-rename.";
     initData.default_enable = true;
     initData.min_version = "13.0";
 
@@ -28,6 +28,9 @@ function OnInit(initData) {
 
     initData.config.DefaultSliceMinSilenceMs = "150";
     initData.config_desc("DefaultSliceMinSilenceMs") = "Default minimum silence gap (ms) for AbletonSlice.";
+
+    initData.config.RenameIncludeCamelot = false;
+    initData.config_desc("RenameIncludeCamelot") = "Include Camelot key code (e.g. [128bpm Am 8A]) when running AbletonRenameWithKeyBpm.";
 }
 
 function OnAddColumns(addColData) {
@@ -147,6 +150,13 @@ function OnAddCommands(addCmdData) {
     cmd.method = "OnCmdCleanOrphanAsd";
     cmd.desc = "Find and delete orphaned .asd files in the active folder whose parent audio file no longer exists.";
     cmd.label = "Ableton: Clean Orphan .asd";
+
+    cmd = addCmdData.AddCommand();
+    cmd.name = "AbletonRenameWithKeyBpm";
+    cmd.method = "OnCmdRenameWithKeyBpm";
+    cmd.desc = "Append detected [BPM Key] tags from SQLite cache/analysis to selected audio files and sync .asd sidecars.";
+    cmd.label = "Ableton: Smart-Rename with BPM & Key";
+    cmd.template = "CAMELOT/S,DRYRUN/S";
 }
 
 // ---------------------------------------------------------------------------
@@ -677,3 +687,135 @@ function OnCmdCleanOrphanAsd(scriptCmdData) {
     cmd.AddLine("Delete");
     cmd.Run();
 }
+
+function SanitizeKeyTag(raw) {
+    return String(raw || "").replace(/[<>:"\/\\|?*]/g, "").replace(/^\s+|\s+$/g, "");
+}
+
+function StripExistingAbletonTag(stem) {
+    return String(stem).replace(/\s*\[[0-9]{2,3}(?:\.[0-9])?bpm[^\]]*\]\s*$/i, "");
+}
+
+function OnCmdRenameWithKeyBpm(scriptCmdData) {
+    var func = scriptCmdData.func;
+    var tab = func.sourcetab;
+    if (!tab || tab.selected_files.count === 0) {
+        DOpus.Output("AbletonRenameWithKeyBpm: No audio files selected.");
+        return;
+    }
+
+    var cliPath = GetCliPath();
+    if (!cliPath) {
+        var warnDlg = func.Dlg();
+        warnDlg.title = "Ableton: Smart-Rename";
+        warnDlg.message = "ableton_cli.exe was not found in Script AddIns\\bin.\nRun scripts\\deploy_plugin.ps1 to install it.";
+        warnDlg.buttons = "OK";
+        warnDlg.icon = "error";
+        warnDlg.Show();
+        return;
+    }
+
+    var includeCamelot = Boolean(Script.config.RenameIncludeCamelot) || Boolean(func.args.got_arg.CAMELOT);
+    var dryRun = Boolean(func.args.got_arg.DRYRUN);
+    var dirPath = String(tab.path);
+    var folderMap = QueryFolderCached(dirPath);
+
+    var renamedCount = 0;
+    var skippedCount = 0;
+    var e = new Enumerator(tab.selected_files);
+    for (; !e.atEnd(); e.moveNext()) {
+        var f = e.item();
+        var ext = String(f.ext);
+        if (!IsAudioExt(ext.toLowerCase())) {
+            continue;
+        }
+
+        var oldFull = String(f.realpath);
+        var oldName = String(f.name);
+        var rec = folderMap[oldName.toLowerCase()];
+        if (!rec || !rec.cached) {
+            rec = RunCliJsonHidden("analyze-file \"" + oldFull + "\"");
+        }
+        if (!rec) {
+            skippedCount++;
+            continue;
+        }
+
+        var tagParts = [];
+        if (rec.bpm && rec.bpm > 0) {
+            tagParts.push(Math.round(rec.bpm) + "bpm");
+        }
+        var keyStr = SanitizeKeyTag(rec.key);
+        if (keyStr.length > 0) {
+            tagParts.push(keyStr);
+        }
+        if (includeCamelot) {
+            var camStr = SanitizeKeyTag(rec.camelot);
+            if (camStr.length > 0) {
+                tagParts.push(camStr);
+            }
+        }
+        if (tagParts.length === 0) {
+            skippedCount++;
+            continue;
+        }
+
+        var stem = String(f.name_stem);
+        var cleanStem = StripExistingAbletonTag(stem);
+        var newName = cleanStem + " [" + tagParts.join(" ") + "]" + ext;
+        if (newName === oldName) {
+            skippedCount++;
+            continue;
+        }
+
+        var parentDir = String(f.path);
+        if (parentDir.charAt(parentDir.length - 1) !== "\\") {
+            parentDir += "\\";
+        }
+        var newFull = parentDir + newName;
+        if (g_fso.FileExists(newFull)) {
+            DOpus.Output("AbletonRenameWithKeyBpm: Skipped (target exists) -> " + newName);
+            skippedCount++;
+            continue;
+        }
+
+        if (dryRun) {
+            DOpus.Output("AbletonRenameWithKeyBpm [DRYRUN]: " + oldName + " -> " + newName);
+            renamedCount++;
+            continue;
+        }
+
+        try {
+            var renCmd = DOpus.Create.Command();
+            renCmd.SetSourceTab(tab);
+            renCmd.AddFile(oldFull);
+            var safeNewName = newName.replace(/"/g, "");
+            renCmd.AddLine("Rename TO=\"" + safeNewName + "\"");
+            renCmd.Run();
+
+            var oldAsd = oldFull + ".asd";
+            var newAsd = newFull + ".asd";
+            if (g_fso.FileExists(oldAsd) && !g_fso.FileExists(newAsd)) {
+                g_fso.MoveFile(oldAsd, newAsd);
+            }
+            renamedCount++;
+        } catch (err) {
+            DOpus.Output("AbletonRenameWithKeyBpm error (" + oldName + "): " + err.message);
+            skippedCount++;
+        }
+    }
+
+    if (!dryRun) {
+        delete g_folderCache[dirPath.toLowerCase()];
+        func.command.RunCommand("Go REFRESH=source");
+    }
+
+    var doneDlg = func.Dlg();
+    doneDlg.title = "Ableton: Smart-Rename with BPM & Key";
+    doneDlg.message = (dryRun ? "[DRYRUN] Would rename " : "Renamed ") +
+        renamedCount + " file(s) (" + skippedCount + " skipped).";
+    doneDlg.buttons = "OK";
+    doneDlg.icon = "info";
+    doneDlg.Show();
+}
+
