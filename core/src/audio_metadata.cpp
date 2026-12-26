@@ -239,7 +239,7 @@ bool WriteBytesAtomic(
             DWORD written = 0;
             if (!::WriteFile(outFile.Get(), bytes.data() + offset, toWrite, &written, nullptr) || written != toWrite) {
                 outError = L"Failed writing temp file: " + FormatWin32Error(::GetLastError());
-                outFile.reset();
+                outFile.Reset();
                 ::DeleteFileW(tempPath.c_str());
                 return false;
             }
