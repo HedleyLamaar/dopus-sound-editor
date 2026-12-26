@@ -61,6 +61,7 @@ add_library(ableton_core STATIC
     core/include/ableton_core/cache_db.h
     core/include/ableton_core/spectrogram.h
     core/include/ableton_core/audio_metadata.h
+    core/include/ableton_core/audio_converter.h
     core/src/audio_loader.cpp
     core/src/audio_dsp.cpp
     core/src/als_parser.cpp
@@ -69,6 +70,7 @@ add_library(ableton_core STATIC
     core/src/cache_db.cpp
     core/src/spectrogram.cpp
     core/src/audio_metadata.cpp
+    core/src/audio_converter.cpp
 )
 target_include_directories(ableton_core
     PUBLIC

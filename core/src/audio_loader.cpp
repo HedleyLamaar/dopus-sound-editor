@@ -371,7 +371,7 @@ bool IsSupportedAudioExtension(std::wstring_view path) noexcept {
 
     return ext == L".wav" || ext == L".wave" || ext == L".flac" ||
            ext == L".aiff" || ext == L".aif" || ext == L".aifc" ||
-           ext == L".mp3";
+           ext == L".mp3" || ext == L".ogg" || ext == L".oga";
 }
 
 bool IsWavExtension(std::wstring_view path) noexcept {

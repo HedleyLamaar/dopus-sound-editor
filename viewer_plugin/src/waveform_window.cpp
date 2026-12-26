@@ -16,7 +16,9 @@
 #include <cwchar>
 #include <cwctype>
 #include <format>
+#include <initializer_list>
 #include <iterator>
+#include <numbers>
 #include <utility>
 
 namespace viewer {
@@ -30,7 +32,7 @@ constexpr wchar_t kRenamePropSelf[] = L"DOpusAbletonSelfPtr";
 constexpr wchar_t kRenamePropOldProc[] = L"DOpusAbletonOldEditProc";
 constexpr float kEdgeHitDip = 6.0f;
 constexpr float kMarkerHitDip = 5.0f;
-constexpr float kInlineSpecMinWidthDip = 250.0f;
+constexpr float kBottomFooterHeightDip = 24.0f;
 constexpr size_t kMaxUndoDepth = 16;
 
 constexpr std::array<uint32_t, 4> kPrimaryColorPresets = {0x4EA1D3u, 0xFF764Du, 0x3ECF8Eu, 0xA78BFAu};
@@ -203,6 +205,7 @@ WaveformWindow::WaveformWindow(CreateKey, bool compactPreviewMode, CustomMessage
 
 WaveformWindow::~WaveformWindow() {
     CommitInlineMarkerRename(true);
+    CancelActiveConvert();
     CancelActiveLoad();
     player_.Stop();
     DiscardDeviceResources();
@@ -453,6 +456,8 @@ void WaveformWindow::Clear() {
     draggingMarkerIdx_ = -1;
     markerDragDirty_ = false;
     infoPopupOpen_ = settings_.infoBoxOpen;
+    convertOpen_ = false;
+    hoveredConvertItem_ = ConvertHitId::None;
     currentPath_.clear();
     statusMessage_.clear();
     toastMessage_.clear();
@@ -1460,7 +1465,7 @@ void WaveformWindow::ExecuteSettingsItem(SettingsHitId item) {
 }
 
 void WaveformWindow::ResetTooltipTimer(ButtonId hovered) {
-    if (!settings_.showTooltips || settingsOpen_ || hovered == ButtonId::None || hovered == ButtonId::InfoBadge) {
+    if (!settings_.showTooltips || settingsOpen_ || convertOpen_ || hovered == ButtonId::None || hovered == ButtonId::InfoBadge) {
         HideTooltip();
         return;
     }
@@ -1483,6 +1488,7 @@ void WaveformWindow::HideTooltip() noexcept {
 
 void WaveformWindow::ExecuteButtonAction(ButtonId id, bool shiftHeld, bool rightClick) {
     if (id == ButtonId::Settings) {
+        convertOpen_ = false;
         settingsOpen_ = !settingsOpen_;
         hoveredSettingsItem_ = SettingsHitId::None;
         HideTooltip();
@@ -1623,6 +1629,10 @@ void WaveformWindow::ExecuteButtonAction(ButtonId id, bool shiftHeld, bool right
             PerformSaveAtomic();
             break;
 
+        case ButtonId::Convert:
+            OpenConvertDialog();
+            break;
+
         default:
             break;
     }
@@ -1676,6 +1686,7 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         }
 
         case WM_DESTROY: {
+            CancelActiveConvert();
             CancelActiveLoad();
             player_.SetStateCallback(nullptr);
             player_.Stop();
@@ -1737,7 +1748,7 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             if (wParam == kTooltipTimerId) {
                 ::KillTimer(hwnd_, kTooltipTimerId);
-                if (settings_.showTooltips && !settingsOpen_ && tooltipButton_ != ButtonId::None) {
+                if (settings_.showTooltips && !settingsOpen_ && !convertOpen_ && tooltipButton_ != ButtonId::None) {
                     tooltipVisible_ = true;
                     ::InvalidateRect(hwnd_, nullptr, FALSE);
                 }
@@ -1750,6 +1761,7 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             hoveredButton_ = ButtonId::None;
             hoveredAlsBtn_ = ButtonId::None;
             hoveredSettingsItem_ = SettingsHitId::None;
+            hoveredConvertItem_ = ConvertHitId::None;
             hoveredMarkerIdx_ = -1;
             HideTooltip();
             ::InvalidateRect(hwnd_, nullptr, FALSE);
@@ -1758,6 +1770,11 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case kMsgLoadComplete: {
             ApplyPendingLoadResult();
+            return 0;
+        }
+
+        case kMsgConvertComplete: {
+            ApplyPendingConvertResult();
             return 0;
         }
 
@@ -1792,6 +1809,18 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
 
             const LayoutMetrics layout = ComputeLayout();
 
+            if (convertOpen_) {
+                const D2D1_RECT_F dlgRect = ComputeConvertDialogRect(layout);
+                const ConvertHitId hit = HitTestConvert(x, y, dlgRect);
+                if (hit != ConvertHitId::None) {
+                    ExecuteConvertItem(hit);
+                    ::InvalidateRect(hwnd_, nullptr, FALSE);
+                } else if (!PointInRect(x, y, dlgRect) && !convertBusy_) {
+                    CloseConvertDialog();
+                }
+                return 0;
+            }
+
             if (settingsOpen_) {
                 const D2D1_RECT_F popRect = ComputeSettingsPopoverRect(layout);
                 const SettingsHitId item = HitTestSettings(x, y, popRect);
@@ -1814,13 +1843,23 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 }
             }
 
-            if (layout.compactInfoMode && infoPopupOpen_) {
-                if (PointInRect(x, y, layout.infoFontDecRect)) {
-                    AdjustInfoFontSize(-1.0f);
-                    return 0;
+            if (loadState_ == LoadState::Ready && audioBuffer_) {
+                if (infoPopupOpen_) {
+                    if (layout.infoFontDecRect.right > layout.infoFontDecRect.left &&
+                        PointInRect(x, y, layout.infoFontDecRect)) {
+                        AdjustInfoFontSize(-1.0f);
+                        return 0;
+                    }
+                    if (layout.infoFontIncRect.right > layout.infoFontIncRect.left &&
+                        PointInRect(x, y, layout.infoFontIncRect)) {
+                        AdjustInfoFontSize(1.0f);
+                        return 0;
+                    }
                 }
-                if (PointInRect(x, y, layout.infoFontIncRect)) {
-                    AdjustInfoFontSize(1.0f);
+                // Clicking the inline bottom-right summary text also expands/collapses the info card.
+                if (layout.infoSummaryRect.right > layout.infoSummaryRect.left &&
+                    PointInRect(x, y, layout.infoSummaryRect)) {
+                    ExecuteButtonAction(ButtonId::InfoBadge, shiftHeld);
                     return 0;
                 }
             }
@@ -1963,7 +2002,7 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         }
 
         case WM_LBUTTONDBLCLK: {
-            if (viewMode_ == ViewMode::AlsProject || loadState_ != LoadState::Ready || !audioBuffer_) {
+            if (viewMode_ == ViewMode::AlsProject || loadState_ != LoadState::Ready || !audioBuffer_ || convertOpen_) {
                 return 0;
             }
             const float x = PxToDip(GET_X_LPARAM(lParam));
@@ -2053,6 +2092,17 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             }
 
             const LayoutMetrics layout = ComputeLayout();
+
+            if (convertOpen_) {
+                const D2D1_RECT_F dlgRect = ComputeConvertDialogRect(layout);
+                const ConvertHitId hit = HitTestConvert(x, y, dlgRect);
+                if (hit != hoveredConvertItem_) {
+                    hoveredConvertItem_ = hit;
+                    ::InvalidateRect(hwnd_, nullptr, FALSE);
+                }
+                ::SetCursor(::LoadCursorW(nullptr, hit != ConvertHitId::None ? IDC_HAND : IDC_ARROW));
+                return 0;
+            }
 
             if (settingsOpen_) {
                 const D2D1_RECT_F popRect = ComputeSettingsPopoverRect(layout);
@@ -2155,7 +2205,7 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         }
 
         case WM_MOUSEWHEEL: {
-            if (loadState_ != LoadState::Ready) {
+            if (loadState_ != LoadState::Ready || convertOpen_) {
                 return 0;
             }
             const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
@@ -2209,12 +2259,34 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 return 0;
             }
 
+            if (convertOpen_) {
+                if (wParam == VK_ESCAPE) {
+                    if (convertBusy_) {
+                        if (convertCancelFlag_) {
+                            convertCancelFlag_->store(true, std::memory_order_release);
+                        }
+                    } else {
+                        CloseConvertDialog();
+                    }
+                    return 0;
+                }
+                if (wParam == VK_RETURN && !convertBusy_) {
+                    StartConvertAsync();
+                    return 0;
+                }
+                return 0;
+            }
+
             if (loadState_ != LoadState::Ready || viewMode_ != ViewMode::Audio) {
                 return 0;
             }
 
             if (ctrlHeld && shiftHeld && wParam == 'M') {
                 PerformExportSlicesFromMarkers();
+                return 0;
+            }
+            if (ctrlHeld && shiftHeld && wParam == 'C') {
+                OpenConvertDialog();
                 return 0;
             }
             if (ctrlHeld && wParam == 'Z') {
@@ -2583,13 +2655,15 @@ WaveformWindow::LayoutMetrics WaveformWindow::ComputeLayout() const {
 
     addRow1Btn(ButtonId::DragToLive, 86.0f, L"DRAG -> LIVE", false, ready, true);
 
-    constexpr float kSettingsW = 42.0f;
+    // Responsive Settings button: full "SETTINGS" label when wide, crisp gear icon when narrow
+    const bool wideSettings = (w >= 640.0f);
+    const float settingsW = wideSettings ? 68.0f : 28.0f;
     float rightEdge = w - kPad;
-    const float settingsLeft = std::max(x + 6.0f, rightEdge - kSettingsW);
+    const float settingsLeft = std::max(x + 6.0f, rightEdge - settingsW);
     m.buttons.push_back(ToolbarButton{
         ButtonId::Settings,
-        D2D1::RectF(settingsLeft, r1Top, settingsLeft + kSettingsW, r1Bot),
-        L"OPT",
+        D2D1::RectF(settingsLeft, r1Top, settingsLeft + settingsW, r1Bot),
+        wideSettings ? L"SETTINGS" : L"",
         settingsOpen_,
         true,
         false,
@@ -2614,17 +2688,9 @@ WaveformWindow::LayoutMetrics WaveformWindow::ComputeLayout() const {
     }
 
     const float textMaxRight = std::max(x + 6.0f, rightEdge - 4.0f);
-    m.timeTextRect = D2D1::RectF(x + 6.0f, 0.0f, std::min(x + 190.0f, textMaxRight), row1H);
-    m.specTextRect = D2D1::RectF(std::min(m.timeTextRect.right + 6.0f, textMaxRight), 0.0f, textMaxRight, row1H);
+    m.timeTextRect = D2D1::RectF(x + 6.0f, 0.0f, textMaxRight, row1H);
 
-    // When the viewer pane is too narrow for the full inline format/rate/peak string,
-    // move file info into a bottom-right INFO pill + popup card over the canvas.
-    m.compactInfoMode = ready && ((m.specTextRect.right - m.specTextRect.left) < kInlineSpecMinWidthDip);
-    if (m.compactInfoMode) {
-        m.timeTextRect.right = textMaxRight;
-    }
-
-    // Row 2: Quick DSP Toolbar + Markers (+M / -M / SLICES) + Undo / Save
+    // Row 2: Quick DSP Toolbar + Markers (+M / -M / SLICES) + Undo / Save / Convert
     float dx = kPad;
     const float r2Top = row1H + 4.0f;
     const float r2Bot = row1H + row2H - 4.0f;
@@ -2665,39 +2731,51 @@ WaveformWindow::LayoutMetrics WaveformWindow::ComputeLayout() const {
     dx += 6.0f;
     addDspBtn(ButtonId::Undo, 44.0f, L"UNDO", ready && !undoStack_.empty());
     addDspBtn(ButtonId::Save, 44.0f, L"SAVE", ready && hasUnsavedEdits_, hasUnsavedEdits_);
+    addDspBtn(ButtonId::Convert, 56.0f, L"CONVERT", ready);
 
     m.toastTextRect = D2D1::RectF(std::min(dx + 6.0f, w - kPad), row1H, w - kPad, row1H + row2H);
 
+    // Bottom footer bar (always right-aligned info summary + expandable arrow pill)
+    const float footerTop = std::max(row1H + row2H + kPad + kRulerH + 16.0f, h - kBottomFooterHeightDip);
+    m.bottomBarRect = D2D1::RectF(0.0f, footerTop, w, std::max(footerTop + 1.0f, h));
+
     const float contentTop = row1H + row2H + kPad;
-    const float contentBottom = std::max(contentTop + kRulerH + 16.0f, h - kPad);
+    const float contentBottom = std::max(contentTop + kRulerH + 16.0f, footerTop - 6.0f);
 
     m.rulerRect = D2D1::RectF(kPad, contentTop, std::max(kPad + 1.0f, w - kPad), contentTop + kRulerH);
     m.canvasRect = D2D1::RectF(kPad, m.rulerRect.bottom, std::max(kPad + 1.0f, w - kPad), contentBottom);
 
-    if (m.compactInfoMode) {
-        constexpr float kBadgeW = 54.0f;
-        constexpr float kBadgeH = 19.0f;
-        const float badgeRight = m.canvasRect.right - 6.0f;
-        const float badgeBottom = m.canvasRect.bottom - 6.0f;
-        const float badgeTop = std::max(m.canvasRect.top + 4.0f, badgeBottom - kBadgeH);
+    if (ready) {
+        constexpr float kBadgeW = 58.0f;
+        constexpr float kBadgeH = 18.0f;
+        const float badgeRight = m.canvasRect.right;
+        const float badgeTop = m.bottomBarRect.top + std::max(1.0f, (kBottomFooterHeightDip - kBadgeH) * 0.5f);
+        const float badgeBottom = badgeTop + kBadgeH;
         m.infoBadgeRect = D2D1::RectF(
-            std::max(m.canvasRect.left + 4.0f, badgeRight - kBadgeW),
+            std::max(kPad, badgeRight - kBadgeW),
             badgeTop,
             badgeRight,
             badgeBottom);
 
+        float nextRight = m.infoBadgeRect.left - 4.0f;
         constexpr float kSizeBtnW = 24.0f;
-        const float incRight = m.infoBadgeRect.left - 4.0f;
-        if (infoPopupOpen_ && incRight - (kSizeBtnW * 2.0f + 3.0f) >= m.canvasRect.left + 4.0f) {
-            m.infoFontIncRect = D2D1::RectF(incRight - kSizeBtnW, badgeTop, incRight, badgeBottom);
+        if (infoPopupOpen_ && nextRight - (kSizeBtnW * 2.0f + 3.0f) >= kPad) {
+            m.infoFontIncRect = D2D1::RectF(nextRight - kSizeBtnW, badgeTop, nextRight, badgeBottom);
             const float decRight = m.infoFontIncRect.left - 3.0f;
             m.infoFontDecRect = D2D1::RectF(decRight - kSizeBtnW, badgeTop, decRight, badgeBottom);
+            nextRight = m.infoFontDecRect.left - 8.0f;
+        } else {
+            nextRight -= 4.0f;
+        }
+
+        if (nextRight - kPad >= 90.0f) {
+            m.infoSummaryRect = D2D1::RectF(kPad, m.bottomBarRect.top, nextRight, m.bottomBarRect.bottom);
         }
 
         m.buttons.push_back(ToolbarButton{
             ButtonId::InfoBadge,
             m.infoBadgeRect,
-            infoPopupOpen_ ? L"INFO ▾" : L"INFO ▸",
+            infoPopupOpen_ ? L"INFO ▾" : L"INFO ▴",
             infoPopupOpen_,
             true,
             false,
@@ -2713,8 +2791,8 @@ WaveformWindow::ButtonId WaveformWindow::HitTestButton(
     float dipX,
     float dipY,
     const LayoutMetrics& layout) const noexcept {
-    // Test floating InfoBadge first so it takes precedence over anything underneath.
-    if (layout.compactInfoMode && PointInRect(dipX, dipY, layout.infoBadgeRect)) {
+    // Test InfoBadge first so it takes precedence cleanly inside the footer bar.
+    if (layout.infoBadgeRect.right > layout.infoBadgeRect.left && PointInRect(dipX, dipY, layout.infoBadgeRect)) {
         return ButtonId::InfoBadge;
     }
     for (const auto& btn : layout.buttons) {
@@ -2913,11 +2991,11 @@ void WaveformWindow::Render() {
     brush_->SetColor(theme_.border);
     renderTarget_->DrawRectangle(outerBox, brush_.Get(), 1.0f);
 
-    if (layout.compactInfoMode && loadState_ == LoadState::Ready && audioBuffer_) {
-        DrawInfoBadgeAndPopup(layout);
-    }
+    DrawBottomFooterAndInfoCard(layout);
 
-    if (settingsOpen_) {
+    if (convertOpen_) {
+        DrawConvertOverlay(layout);
+    } else if (settingsOpen_) {
         DrawSettingsPopover(layout);
     } else if (tooltipVisible_ && settings_.showTooltips) {
         DrawTooltipOverlay(layout);
@@ -2927,6 +3005,37 @@ void WaveformWindow::Render() {
     if (hr == D2DERR_RECREATE_TARGET) {
         DiscardDeviceResources();
     }
+}
+
+void WaveformWindow::DrawGearIcon(
+    const D2D1_RECT_F& rect,
+    const D2D1_COLOR_F& strokeColor,
+    const D2D1_COLOR_F& holeColor) {
+    const float cx = 0.5f * (rect.left + rect.right);
+    const float cy = 0.5f * (rect.top + rect.bottom);
+    const float minDim = std::min(rect.right - rect.left, rect.bottom - rect.top);
+    const float bodyR = std::max(4.0f, minDim * 0.25f);
+    const float toothOuterR = bodyR + 2.3f;
+    const float toothInnerR = bodyR - 0.5f;
+    const float holeR = std::max(1.8f, bodyR * 0.48f);
+
+    brush_->SetColor(strokeColor);
+    constexpr int kTeeth = 8;
+    constexpr float kTwoPi = 2.0f * std::numbers::pi_v<float>;
+    for (int i = 0; i < kTeeth; ++i) {
+        const float angle = (static_cast<float>(i) / static_cast<float>(kTeeth)) * kTwoPi;
+        const float ca = std::cos(angle);
+        const float sa = std::sin(angle);
+        renderTarget_->DrawLine(
+            D2D1::Point2F(cx + ca * toothInnerR, cy + sa * toothInnerR),
+            D2D1::Point2F(cx + ca * toothOuterR, cy + sa * toothOuterR),
+            brush_.Get(),
+            2.4f);
+    }
+
+    renderTarget_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), bodyR, bodyR), brush_.Get());
+    brush_->SetColor(holeColor);
+    renderTarget_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), holeR, holeR), brush_.Get());
 }
 
 void WaveformWindow::DrawButton(const ToolbarButton& btn) {
@@ -2954,6 +3063,11 @@ void WaveformWindow::DrawButton(const ToolbarButton& btn) {
 
     brush_->SetColor(bg);
     renderTarget_->FillRoundedRectangle(rr, brush_.Get());
+
+    if (btn.id == ButtonId::Settings && btn.label.empty()) {
+        DrawGearIcon(btn.rect, fg, bg);
+        return;
+    }
 
     brush_->SetColor(fg);
     const bool isRow2 = (viewMode_ == ViewMode::Audio) && (btn.rect.top >= 30.0f);
@@ -3018,39 +3132,6 @@ void WaveformWindow::DrawToolbarBars(const LayoutMetrics& layout) {
             monoTextFormat_.Get(),
             layout.timeTextRect,
             brush_.Get());
-
-        if (!layout.compactInfoMode && (layout.specTextRect.right - layout.specTextRect.left >= kInlineSpecMinWidthDip)) {
-            const double kHz = sr / 1000.0;
-            const std::wstring chLabel = (audioBuffer_->channels == 1)
-                ? L"Mono"
-                : (audioBuffer_->channels == 2 ? L"Stereo" : std::format(L"{}ch", audioBuffer_->channels));
-
-            std::wstring specStr;
-            if ((layout.specTextRect.right - layout.specTextRect.left) >= 340.0f) {
-                specStr = std::format(
-                    L"{} | {:.1f}kHz | {} | {:.1f} LUFS | {:+.1f} dBTP",
-                    audioBuffer_->formatLabel,
-                    kHz,
-                    chLabel,
-                    loudnessStats_.integratedLufs,
-                    loudnessStats_.truePeakDbtp);
-            } else {
-                specStr = std::format(
-                    L"{} | {:.1f}kHz | {} | {:+.1f} dBFS",
-                    audioBuffer_->formatLabel,
-                    kHz,
-                    chLabel,
-                    audioBuffer_->peakDbfs);
-            }
-
-            brush_->SetColor(loudnessStats_.clipped ? theme_.clipWarning : theme_.textSecondary);
-            renderTarget_->DrawTextW(
-                specStr.c_str(),
-                static_cast<UINT32>(specStr.size()),
-                badgeTextFormat_.Get(),
-                layout.specTextRect,
-                brush_.Get());
-        }
     }
 
     if (!toastMessage_.empty() && (layout.toastTextRect.right - layout.toastTextRect.left > 60.0f)) {
@@ -3345,23 +3426,72 @@ void WaveformWindow::DrawMarkers(const LayoutMetrics& layout) {
     renderTarget_->PopAxisAlignedClip();
 }
 
-void WaveformWindow::DrawInfoBadgeAndPopup(const LayoutMetrics& layout) {
-    if (!audioBuffer_) {
+void WaveformWindow::DrawBottomFooterAndInfoCard(const LayoutMetrics& layout) {
+    // Draw bottom footer strip with top hairline border
+    brush_->SetColor(theme_.dspBarBg);
+    renderTarget_->FillRectangle(layout.bottomBarRect, brush_.Get());
+    brush_->SetColor(theme_.border);
+    renderTarget_->DrawLine(
+        D2D1::Point2F(0.0f, layout.bottomBarRect.top + 0.5f),
+        D2D1::Point2F(layout.bottomBarRect.right, layout.bottomBarRect.top + 0.5f),
+        brush_.Get(),
+        1.0f);
+
+    if (loadState_ != LoadState::Ready || !audioBuffer_) {
         return;
+    }
+
+    const auto& buf = *audioBuffer_;
+    const double sr = static_cast<double>(buf.sampleRate);
+    const double kHz = sr / 1000.0;
+    const std::wstring chLabel = (buf.channels == 1)
+        ? L"Mono"
+        : (buf.channels == 2 ? L"Stereo" : std::format(L"{} ch", buf.channels));
+    const bool isClipping = loudnessStats_.clipped || player_.HasOutputClipped();
+
+    // Right-aligned inline summary directly left of [A-][A+] / [INFO ▲/▼]
+    if (layout.infoSummaryRect.right - layout.infoSummaryRect.left >= 90.0f) {
+        const float sumW = layout.infoSummaryRect.right - layout.infoSummaryRect.left;
+        std::wstring summary;
+        if (sumW >= 340.0f) {
+            summary = std::format(
+                L"{} | {:.1f} kHz | {} | {:.1f} LUFS | {:+.1f} dBTP",
+                buf.formatLabel,
+                kHz,
+                chLabel,
+                loudnessStats_.integratedLufs,
+                loudnessStats_.truePeakDbtp);
+        } else if (sumW >= 220.0f) {
+            summary = std::format(
+                L"{} | {:.1f} kHz | {} | {:+.1f} dBFS",
+                buf.formatLabel,
+                kHz,
+                chLabel,
+                buf.peakDbfs);
+        } else {
+            summary = std::format(L"{} | {:.1f} kHz", buf.formatLabel, kHz);
+        }
+
+        brush_->SetColor(isClipping ? theme_.clipWarning : theme_.textSecondary);
+        badgeTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+        renderTarget_->DrawTextW(
+            summary.c_str(),
+            static_cast<UINT32>(summary.size()),
+            badgeTextFormat_.Get(),
+            layout.infoSummaryRect,
+            brush_.Get());
     }
 
     const bool hovered = (hoveredButton_ == ButtonId::InfoBadge);
 
-    // Floating INFO pill at bottom-right of waveform canvas (defaults open, click to collapse/expand)
-    const D2D1_ROUNDED_RECT pillRr = D2D1::RoundedRect(layout.infoBadgeRect, 4.0f, 4.0f);
-    D2D1_COLOR_F pillBg = theme_.toolbarBg;
-    pillBg.a = 0.94f;
-    brush_->SetColor(infoPopupOpen_ ? theme_.buttonActive : pillBg);
+    // Expandable [INFO ▴] / [INFO ▾] pill flush right with the waveform box
+    const D2D1_ROUNDED_RECT pillRr = D2D1::RoundedRect(layout.infoBadgeRect, 3.5f, 3.5f);
+    brush_->SetColor(infoPopupOpen_ ? theme_.buttonActive : (hovered ? theme_.buttonHover : theme_.buttonBg));
     renderTarget_->FillRoundedRectangle(pillRr, brush_.Get());
     brush_->SetColor((infoPopupOpen_ || hovered) ? theme_.accent : theme_.border);
     renderTarget_->DrawRoundedRectangle(pillRr, brush_.Get(), 1.0f);
 
-    const wchar_t* badgeLabel = infoPopupOpen_ ? L"INFO ▾" : L"INFO ▸";
+    const wchar_t* badgeLabel = infoPopupOpen_ ? L"INFO ▾" : L"INFO ▴";
     brush_->SetColor(infoPopupOpen_ ? D2D1::ColorF(D2D1::ColorF::White) : theme_.textPrimary);
     smallBtnFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
     renderTarget_->DrawTextW(
@@ -3375,13 +3505,13 @@ void WaveformWindow::DrawInfoBadgeAndPopup(const LayoutMetrics& layout) {
         return;
     }
 
-    // Inline A- / A+ text size pills right next to INFO badge
+    // Inline A- / A+ text size pills right next to INFO badge inside footer bar
     auto drawMiniBtn = [&](const D2D1_RECT_F& r, const wchar_t* label) {
         if (r.right <= r.left) {
             return;
         }
         const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(r, 3.0f, 3.0f);
-        brush_->SetColor(pillBg);
+        brush_->SetColor(theme_.buttonBg);
         renderTarget_->FillRoundedRectangle(rr, brush_.Get());
         brush_->SetColor(theme_.border);
         renderTarget_->DrawRoundedRectangle(rr, brush_.Get(), 1.0f);
@@ -3395,13 +3525,6 @@ void WaveformWindow::DrawInfoBadgeAndPopup(const LayoutMetrics& layout) {
     if (!infoTitleFormat_ || !infoBodyFormat_) {
         RecreateInfoTextFormats();
     }
-
-    const auto& buf = *audioBuffer_;
-    const double sr = static_cast<double>(buf.sampleRate);
-    const double kHz = sr / 1000.0;
-    const std::wstring chLabel = (buf.channels == 1)
-        ? L"Mono"
-        : (buf.channels == 2 ? L"Stereo" : std::format(L"{} ch", buf.channels));
 
     std::wstring bitrateLine;
     if (buf.fileSizeBytes > 0 && buf.durationSeconds > 0.001) {
@@ -3436,7 +3559,6 @@ void WaveformWindow::DrawInfoBadgeAndPopup(const LayoutMetrics& layout) {
         L"LUFS {:.1f} | RMS {:.1f} dBFS",
         loudnessStats_.integratedLufs,
         loudnessStats_.rmsDbfs);
-    const bool isClipping = loudnessStats_.clipped || player_.HasOutputClipped();
     const InfoRow rows[] = {
         {buf.fileName, theme_.textPrimary},
         {std::format(L"{} | {:.1f} kHz | {}", buf.formatLabel, kHz, chLabel), theme_.textSecondary},
@@ -3459,15 +3581,15 @@ void WaveformWindow::DrawInfoBadgeAndPopup(const LayoutMetrics& layout) {
         }
     }
     const float estW = static_cast<float>(maxChars) * (fontDip * 0.62f) + kPadX * 2.0f + 8.0f;
-    const float maxCardW = std::max(140.0f, (layout.canvasRect.right - layout.canvasRect.left) - 12.0f);
+    const float maxCardW = std::max(140.0f, (layout.canvasRect.right - layout.canvasRect.left) - 8.0f);
     const float cardW = std::min(maxCardW, std::max(220.0f, estW));
     const float cardH = kPadY * 2.0f + static_cast<float>(std::size(rows)) * rowH;
 
-    // Anchor bottom-right directly above the INFO pill, extending leftward within the waveform box
-    const float right = layout.infoBadgeRect.right;
-    const float left = std::max(layout.canvasRect.left + 6.0f, right - cardW);
-    const float bottom = std::max(kPadY * 2.0f + rowH, layout.infoBadgeRect.top - 5.0f);
-    const float top = std::max(6.0f, bottom - cardH);
+    // Anchor bottom-right directly above the footer bar, flush right with the waveform box
+    const float right = layout.canvasRect.right;
+    const float left = std::max(layout.canvasRect.left, right - cardW);
+    const float bottom = std::max(kPadY * 2.0f + rowH, layout.bottomBarRect.top - 6.0f);
+    const float top = std::max(layout.rulerRect.top + 4.0f, bottom - cardH);
 
     const D2D1_RECT_F cardRect = D2D1::RectF(left, top, right, bottom);
     const D2D1_ROUNDED_RECT cardRr = D2D1::RoundedRect(cardRect, 6.0f, 6.0f);
@@ -3867,6 +3989,8 @@ std::wstring WaveformWindow::GetTooltipTextForButton(ButtonId id) const {
             return tip(L"Undo last edit", L"Ctrl+Z");
         case ButtonId::Save:
             return tip(L"Atomic 24-bit WAV save (embeds cue markers)", L"Ctrl+S");
+        case ButtonId::Convert:
+            return tip(L"Convert / export to WAV, FLAC, AIFF, MP3, or OGG with custom settings", L"Ctrl+Shift+C");
         case ButtonId::Settings:
             return tip(L"Settings: tooltips, auto-tag, UI zoom, DSP & waveform colors", L"Ctrl +/-/0");
         default:
@@ -4068,6 +4192,908 @@ void WaveformWindow::DrawTooltipOverlay(const LayoutMetrics& layout) {
         smallBtnFormat_.Get(),
         tipRect,
         brush_.Get());
+}
+
+void WaveformWindow::OpenConvertDialog() {
+    if (loadState_ != LoadState::Ready || !audioBuffer_ || currentPath_.empty()) {
+        return;
+    }
+
+    settingsOpen_ = false;
+    hoveredSettingsItem_ = SettingsHitId::None;
+    HideTooltip();
+
+    if (!convertBusy_) {
+        const auto detected = ableton_core::DetectFormatFromExtension(currentPath_);
+        convertOpts_.format = detected;
+        convertOpts_.bitDepth = ableton_core::PcmBitDepth::Int24;
+        convertOpts_.flacCompressionLevel = 5;
+        convertOpts_.mp3BitrateMode = ableton_core::Mp3BitrateMode::Cbr;
+        convertOpts_.mp3BitrateKbps = 320;
+        convertOpts_.mp3VbrQuality = 2;
+        convertOpts_.oggQuality = 0.6f;
+        convertOpts_.targetSampleRate = 0;
+        convertOpts_.channelMode = ableton_core::ChannelMode::Keep;
+        convertOpts_.normalize = false;
+        convertOpts_.normalizeTargetDbfs = settings_.normalizeTargetDbfs;
+        convertOpts_.useSelectionOnly = HasSelection();
+        convertOpts_.selStartFrame = HasSelection() ? selStartFrame_ : 0;
+        convertOpts_.selEndFrame = HasSelection() ? selEndFrame_ : 0;
+        convertOpts_.preserveMarkers = true;
+        convertOpts_.preserveBpmKeyTags = true;
+        convertOpts_.overwriteExisting = false;
+        // Default Save As directory = exact same directory as current file
+        convertOpts_.outputPath = ableton_core::BuildDefaultConvertedPath(currentPath_, convertOpts_.format, true);
+        convertStatusText_.clear();
+        convertStatusIsError_ = false;
+    }
+
+    convertOpen_ = true;
+    hoveredConvertItem_ = ConvertHitId::None;
+    if (hwnd_ != nullptr) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void WaveformWindow::CloseConvertDialog() noexcept {
+    convertOpen_ = false;
+    hoveredConvertItem_ = ConvertHitId::None;
+    if (hwnd_ != nullptr && ::IsWindow(hwnd_)) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void WaveformWindow::UpdateConvertOutputExtension() {
+    if (convertOpts_.outputPath.empty()) {
+        convertOpts_.outputPath = ableton_core::BuildDefaultConvertedPath(
+            currentPath_,
+            convertOpts_.format,
+            !convertOpts_.overwriteExisting);
+        return;
+    }
+
+    const size_t slash = convertOpts_.outputPath.find_last_of(L"\\/");
+    const size_t dot = convertOpts_.outputPath.find_last_of(L'.');
+    const bool hasExt = (dot != std::wstring::npos) && (slash == std::wstring::npos || dot > slash);
+    std::wstring base = hasExt ? convertOpts_.outputPath.substr(0, dot) : convertOpts_.outputPath;
+    const std::wstring newExt = ableton_core::ConvertFormatExtension(convertOpts_.format);
+
+    std::wstring candidate = base + newExt;
+    // Avoid colliding directly with the source file unless overwrite is enabled.
+    if (!convertOpts_.overwriteExisting && !currentPath_.empty()) {
+        auto toLower = [](std::wstring_view s) {
+            std::wstring out(s);
+            for (wchar_t& ch : out) {
+                ch = static_cast<wchar_t>(std::towlower(ch));
+            }
+            return out;
+        };
+        if (toLower(candidate) == toLower(currentPath_)) {
+            candidate = base + L"_converted" + newExt;
+        }
+    }
+    convertOpts_.outputPath = std::move(candidate);
+}
+
+void WaveformWindow::BrowseConvertOutputPath() {
+    if (convertBusy_) {
+        return;
+    }
+
+    std::array<wchar_t, 1024> fileBuf{};
+    if (!convertOpts_.outputPath.empty()) {
+        const size_t copyLen = std::min<size_t>(convertOpts_.outputPath.size(), fileBuf.size() - 1);
+        std::wmemcpy(fileBuf.data(), convertOpts_.outputPath.c_str(), copyLen);
+    }
+
+    std::wstring initialDir;
+    const std::wstring refPath = !convertOpts_.outputPath.empty() ? convertOpts_.outputPath : currentPath_;
+    const size_t slash = refPath.find_last_of(L"\\/");
+    if (slash != std::wstring::npos) {
+        initialDir = refPath.substr(0, slash);
+    }
+
+    static constexpr wchar_t kFilter[] =
+        L"WAV Audio (*.wav)\0*.wav\0"
+        L"FLAC Lossless (*.flac)\0*.flac\0"
+        L"AIFF Audio (*.aiff;*.aif)\0*.aiff;*.aif\0"
+        L"MP3 Audio (*.mp3)\0*.mp3\0"
+        L"OGG Vorbis (*.ogg)\0*.ogg\0"
+        L"All Files (*.*)\0*.*\0";
+
+    DWORD filterIndex = 1;
+    switch (convertOpts_.format) {
+        case ableton_core::ConvertFormat::Wav:  filterIndex = 1; break;
+        case ableton_core::ConvertFormat::Flac: filterIndex = 2; break;
+        case ableton_core::ConvertFormat::Aiff: filterIndex = 3; break;
+        case ableton_core::ConvertFormat::Mp3:  filterIndex = 4; break;
+        case ableton_core::ConvertFormat::Ogg:  filterIndex = 5; break;
+    }
+
+    const std::wstring defExt = std::wstring(ableton_core::ConvertFormatExtension(convertOpts_.format)).substr(1);
+
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = hwnd_;
+    ofn.lpstrFilter = kFilter;
+    ofn.nFilterIndex = filterIndex;
+    ofn.lpstrFile = fileBuf.data();
+    ofn.nMaxFile = static_cast<DWORD>(fileBuf.size());
+    ofn.lpstrInitialDir = initialDir.empty() ? nullptr : initialDir.c_str();
+    ofn.lpstrDefExt = defExt.c_str();
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_HIDEREADONLY;
+
+    if (::GetSaveFileNameW(&ofn)) {
+        convertOpts_.outputPath = fileBuf.data();
+        // Sync selected format tab with chosen extension if user changed it in the Save dialog.
+        const auto pickedFmt = ableton_core::DetectFormatFromExtension(convertOpts_.outputPath);
+        convertOpts_.format = pickedFmt;
+        if (pickedFmt == ableton_core::ConvertFormat::Flac &&
+            (convertOpts_.bitDepth == ableton_core::PcmBitDepth::Int32 ||
+             convertOpts_.bitDepth == ableton_core::PcmBitDepth::Float32)) {
+            convertOpts_.bitDepth = ableton_core::PcmBitDepth::Int24;
+        }
+        // User confirmed overwrite prompt if the file already existed.
+        const DWORD attrs = ::GetFileAttributesW(convertOpts_.outputPath.c_str());
+        if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+            convertOpts_.overwriteExisting = true;
+        }
+        convertStatusText_.clear();
+        convertStatusIsError_ = false;
+    }
+}
+
+void WaveformWindow::CancelActiveConvert() {
+    if (convertCancelFlag_) {
+        convertCancelFlag_->store(true, std::memory_order_release);
+    }
+    if (convertThread_.joinable()) {
+        convertThread_.join();
+    }
+    convertCancelFlag_.reset();
+    convertBusy_ = false;
+    std::scoped_lock lock(pendingConvertMutex_);
+    pendingConvertResult_.reset();
+}
+
+void WaveformWindow::StartConvertAsync() {
+    if (convertBusy_ || !audioBuffer_) {
+        return;
+    }
+    if (convertOpts_.outputPath.empty()) {
+        convertStatusText_ = L"Please choose an output file path.";
+        convertStatusIsError_ = true;
+        return;
+    }
+
+    // Check overwrite guard upfront for instant feedback.
+    if (!convertOpts_.overwriteExisting) {
+        const DWORD attrs = ::GetFileAttributesW(convertOpts_.outputPath.c_str());
+        if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+            convertStatusText_ = L"File exists — enable Overwrite or click Browse.";
+            convertStatusIsError_ = true;
+            return;
+        }
+    }
+
+    if (convertThread_.joinable()) {
+        convertThread_.join();
+    }
+
+    // Snapshot immutable data for safe background conversion.
+    auto bufferSnap = audioBuffer_;
+    ableton_core::ConvertOptions optsSnap = convertOpts_;
+    if (optsSnap.useSelectionOnly && HasSelection()) {
+        optsSnap.selStartFrame = selStartFrame_;
+        optsSnap.selEndFrame = selEndFrame_;
+    } else {
+        optsSnap.useSelectionOnly = false;
+    }
+
+    auto cancelFlag = std::make_shared<std::atomic<bool>>(false);
+    convertCancelFlag_ = cancelFlag;
+    convertBusy_ = true;
+    convertStatusText_ = L"Converting...";
+    convertStatusIsError_ = false;
+
+    const HWND targetHwnd = hwnd_;
+    const std::wstring sourcePathSnap = currentPath_;
+
+    convertThread_ = std::jthread([this, bufferSnap = std::move(bufferSnap), optsSnap = std::move(optsSnap),
+                                   cancelFlag, targetHwnd, sourcePathSnap]() mutable {
+        ableton_core::BpmKeyMetadata tags{};
+        bool hasTags = false;
+        if (optsSnap.preserveBpmKeyTags && !sourcePathSnap.empty()) {
+            uint64_t mt = 0, sz = 0;
+            ableton_core::MetadataCacheDb db;
+            if (db.Open() && ableton_core::QueryFileFingerprint(sourcePathSnap, mt, sz)) {
+                ableton_core::AudioAnalysisMetrics cached{};
+                if (db.TryGetAudio(sourcePathSnap, mt, sz, cached) &&
+                    (cached.bpm > 0.0 || !cached.musicalKey.empty())) {
+                    tags.bpm = cached.bpm;
+                    tags.musicalKey = cached.musicalKey;
+                    tags.camelotKey = cached.camelotKey;
+                    hasTags = true;
+                }
+            }
+        }
+
+        auto result = std::make_unique<ableton_core::ConvertResult>(
+            ableton_core::ConvertAudioFileAtomic(
+                *bufferSnap,
+                optsSnap,
+                hasTags ? &tags : nullptr,
+                cancelFlag.get()));
+
+        {
+            std::scoped_lock lock(pendingConvertMutex_);
+            pendingConvertResult_ = std::move(result);
+        }
+
+        if (targetHwnd != nullptr && ::IsWindow(targetHwnd)) {
+            ::PostMessageW(targetHwnd, kMsgConvertComplete, 0, 0);
+        }
+    });
+}
+
+void WaveformWindow::ApplyPendingConvertResult() {
+    std::unique_ptr<ableton_core::ConvertResult> res;
+    {
+        std::scoped_lock lock(pendingConvertMutex_);
+        res = std::move(pendingConvertResult_);
+    }
+    if (convertThread_.joinable()) {
+        convertThread_.join();
+    }
+    convertCancelFlag_.reset();
+    convertBusy_ = false;
+
+    if (!res) {
+        return;
+    }
+
+    if (res->cancelled) {
+        convertStatusText_ = L"Conversion cancelled.";
+        convertStatusIsError_ = false;
+        if (hwnd_ != nullptr) {
+            ::InvalidateRect(hwnd_, nullptr, FALSE);
+        }
+        return;
+    }
+
+    if (!res->ok) {
+        convertStatusText_ = res->message.empty() ? L"Conversion failed." : res->message;
+        convertStatusIsError_ = true;
+        if (hwnd_ != nullptr) {
+            ::InvalidateRect(hwnd_, nullptr, FALSE);
+        }
+        return;
+    }
+
+    const std::wstring outPath = res->outputPath;
+    const std::wstring msg = res->message;
+    convertOpen_ = false;
+    hoveredConvertItem_ = ConvertHitId::None;
+    convertStatusText_.clear();
+    convertStatusIsError_ = false;
+
+    if (settings_.convertLoadAfter && !outPath.empty()) {
+        LoadFileAsync(outPath);
+        ShowToast(msg + L" (loaded)", false);
+    } else {
+        ShowToast(msg, false);
+    }
+    if (hwnd_ != nullptr) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+D2D1_RECT_F WaveformWindow::ComputeConvertDialogRect(const LayoutMetrics& layout) const noexcept {
+    const float winW = std::max(1.0f, layout.clientRect.right);
+    const float winH = std::max(1.0f, layout.clientRect.bottom);
+    const float dlgW = std::min(556.0f, std::max(300.0f, winW - 24.0f));
+    const float dlgH = std::min(430.0f, std::max(340.0f, winH - 20.0f));
+    const float left = std::max(4.0f, (winW - dlgW) * 0.5f);
+    const float top = std::max(4.0f, (winH - dlgH) * 0.5f);
+    return D2D1::RectF(left, top, std::min(winW - 4.0f, left + dlgW), std::min(winH - 4.0f, top + dlgH));
+}
+
+std::vector<WaveformWindow::ConvertHitZone> WaveformWindow::BuildConvertHitZones(const D2D1_RECT_F& dlg) const {
+    std::vector<ConvertHitZone> zones;
+    const float pad = 16.0f;
+    const float dlgW = dlg.right - dlg.left;
+    const float labelColW = (dlgW < 420.0f) ? 68.0f : 88.0f;
+    const float pillStart = dlg.left + pad + labelColW;
+    const float pillH = 22.0f;
+    const float gap = 4.0f;
+    const float rowStep = 30.0f;
+    const bool controlsEnabled = !convertBusy_;
+
+    auto addRowPills = [&](float y, std::initializer_list<std::pair<ConvertHitId, float>> items, bool rowEnabled = true) {
+        float px = pillStart;
+        for (const auto& [id, w] : items) {
+            if (px + w > dlg.right - pad + 1.0f) {
+                break;
+            }
+            zones.push_back({id, D2D1::RectF(px, y, px + w, y + pillH), controlsEnabled && rowEnabled});
+            px += w + gap;
+        }
+    };
+
+    // Header close button
+    zones.push_back({ConvertHitId::Close, D2D1::RectF(dlg.right - pad - 24.0f, dlg.top + 12.0f, dlg.right - pad, dlg.top + 36.0f), controlsEnabled});
+
+    float y = dlg.top + 58.0f;
+
+    // Row 1: Format
+    const float fmtW = std::min(62.0f, std::max(42.0f, ((dlg.right - pad - pillStart) - gap * 4.0f) / 5.0f));
+    addRowPills(y, {
+        {ConvertHitId::FormatWav,  fmtW},
+        {ConvertHitId::FormatFlac, fmtW},
+        {ConvertHitId::FormatAiff, fmtW},
+        {ConvertHitId::FormatMp3,  fmtW},
+        {ConvertHitId::FormatOgg,  fmtW}
+    });
+    y += rowStep;
+
+    // Row 2: Format-specific settings
+    if (convertOpts_.format == ableton_core::ConvertFormat::Wav ||
+        convertOpts_.format == ableton_core::ConvertFormat::Aiff) {
+        addRowPills(y, {
+            {ConvertHitId::Bit16,  54.0f},
+            {ConvertHitId::Bit24,  54.0f},
+            {ConvertHitId::Bit32,  54.0f},
+            {ConvertHitId::Bit32f, 68.0f}
+        });
+    } else if (convertOpts_.format == ableton_core::ConvertFormat::Flac) {
+        addRowPills(y, {
+            {ConvertHitId::Bit16, 52.0f},
+            {ConvertHitId::Bit24, 52.0f}
+        });
+        const float lvlX = pillStart + 104.0f + gap * 2.0f + 46.0f;
+        if (lvlX + 68.0f <= dlg.right - pad) {
+            zones.push_back({ConvertHitId::FlacLevelDec, D2D1::RectF(lvlX, y, lvlX + 22.0f, y + pillH), controlsEnabled});
+            zones.push_back({ConvertHitId::FlacLevelInc, D2D1::RectF(lvlX + 46.0f, y, lvlX + 68.0f, y + pillH), controlsEnabled});
+        }
+    } else if (convertOpts_.format == ableton_core::ConvertFormat::Mp3) {
+        addRowPills(y, {
+            {ConvertHitId::Mp3ModeCbr, 44.0f},
+            {ConvertHitId::Mp3ModeVbr, 44.0f}
+        });
+        float subX = pillStart + 88.0f + gap * 2.0f + 8.0f;
+        if (convertOpts_.mp3BitrateMode == ableton_core::Mp3BitrateMode::Cbr) {
+            const ConvertHitId ids[] = {ConvertHitId::Mp3Rate128, ConvertHitId::Mp3Rate192, ConvertHitId::Mp3Rate256, ConvertHitId::Mp3Rate320};
+            for (ConvertHitId id : ids) {
+                if (subX + 44.0f <= dlg.right - pad + 1.0f) {
+                    zones.push_back({id, D2D1::RectF(subX, y, subX + 44.0f, y + pillH), controlsEnabled});
+                    subX += 44.0f + gap;
+                }
+            }
+        } else {
+            const ConvertHitId ids[] = {ConvertHitId::Mp3Vbr0, ConvertHitId::Mp3Vbr2, ConvertHitId::Mp3Vbr4, ConvertHitId::Mp3Vbr6, ConvertHitId::Mp3Vbr8};
+            for (ConvertHitId id : ids) {
+                if (subX + 34.0f <= dlg.right - pad + 1.0f) {
+                    zones.push_back({id, D2D1::RectF(subX, y, subX + 34.0f, y + pillH), controlsEnabled});
+                    subX += 34.0f + gap;
+                }
+            }
+        }
+    } else {
+        // OGG Vorbis quality
+        addRowPills(y, {
+            {ConvertHitId::OggQ02, 48.0f},
+            {ConvertHitId::OggQ04, 48.0f},
+            {ConvertHitId::OggQ06, 48.0f},
+            {ConvertHitId::OggQ08, 48.0f},
+            {ConvertHitId::OggQ10, 48.0f}
+        });
+    }
+    y += rowStep;
+
+    // Row 3: Sample Rate
+    const float srW = std::min(52.0f, std::max(38.0f, ((dlg.right - pad - pillStart) - gap * 5.0f) / 6.0f));
+    addRowPills(y, {
+        {ConvertHitId::SrKeep, srW},
+        {ConvertHitId::Sr441,  srW},
+        {ConvertHitId::Sr480,  srW},
+        {ConvertHitId::Sr882,  srW},
+        {ConvertHitId::Sr960,  srW},
+        {ConvertHitId::Sr192,  srW}
+    });
+    y += rowStep;
+
+    // Row 4: Channels
+    addRowPills(y, {
+        {ConvertHitId::ChKeep,   54.0f},
+        {ConvertHitId::ChMono,   54.0f},
+        {ConvertHitId::ChStereo, 58.0f}
+    });
+    y += rowStep;
+
+    // Row 5: Range
+    zones.push_back({ConvertHitId::RangeFull, D2D1::RectF(pillStart, y, pillStart + 64.0f, y + pillH), controlsEnabled});
+    zones.push_back({ConvertHitId::RangeSel,  D2D1::RectF(pillStart + 68.0f, y, pillStart + 138.0f, y + pillH), controlsEnabled && HasSelection()});
+    y += rowStep;
+
+    // Row 6: Normalize
+    const float normW = std::min(58.0f, std::max(42.0f, ((dlg.right - pad - pillStart) - gap * 4.0f) / 5.0f));
+    addRowPills(y, {
+        {ConvertHitId::NormOff, 42.0f},
+        {ConvertHitId::Norm01,  normW},
+        {ConvertHitId::Norm10,  normW},
+        {ConvertHitId::Norm30,  normW},
+        {ConvertHitId::Norm60,  normW}
+    });
+    y += rowStep + 4.0f;
+
+    // Checkboxes (2x2 grid)
+    const float halfW = (dlgW - pad * 2.0f) * 0.5f;
+    const float cbH = 22.0f;
+    zones.push_back({ConvertHitId::ToggleMarkers,   D2D1::RectF(dlg.left + pad, y, dlg.left + pad + halfW - 4.0f, y + cbH),
+                     controlsEnabled && (convertOpts_.format == ableton_core::ConvertFormat::Wav)});
+    zones.push_back({ConvertHitId::ToggleTags,      D2D1::RectF(dlg.left + pad + halfW + 4.0f, y, dlg.right - pad, y + cbH),
+                     controlsEnabled && (convertOpts_.format != ableton_core::ConvertFormat::Ogg)});
+    y += 24.0f;
+    zones.push_back({ConvertHitId::ToggleOverwrite, D2D1::RectF(dlg.left + pad, y, dlg.left + pad + halfW - 4.0f, y + cbH), controlsEnabled});
+    zones.push_back({ConvertHitId::ToggleLoadAfter, D2D1::RectF(dlg.left + pad + halfW + 4.0f, y, dlg.right - pad, y + cbH), controlsEnabled});
+    y += 32.0f;
+
+    // Save As path row (label sits at y, box sits at y+16)
+    const float boxTop = y + 16.0f;
+    const float boxH = 26.0f;
+    const float browseW = 74.0f;
+    zones.push_back({ConvertHitId::BrowsePath, D2D1::RectF(dlg.left + pad, boxTop, dlg.right - pad, boxTop + boxH), controlsEnabled});
+    (void)browseW;
+
+    // Footer action buttons anchored cleanly to dialog bottom
+    const float btnH = 28.0f;
+    const float btnTop = dlg.bottom - pad - btnH;
+    zones.push_back({ConvertHitId::StartConvert,  D2D1::RectF(dlg.right - pad - 90.0f, btnTop, dlg.right - pad, btnTop + btnH), controlsEnabled});
+    zones.push_back({ConvertHitId::CancelConvert, D2D1::RectF(dlg.right - pad - 90.0f - 8.0f - 74.0f, btnTop, dlg.right - pad - 90.0f - 8.0f, btnTop + btnH), true});
+
+    return zones;
+}
+
+WaveformWindow::ConvertHitId WaveformWindow::HitTestConvert(float dipX, float dipY, const D2D1_RECT_F& dlg) const {
+    if (!PointInRect(dipX, dipY, dlg)) {
+        return ConvertHitId::None;
+    }
+    for (const auto& z : BuildConvertHitZones(dlg)) {
+        if (z.enabled && PointInRect(dipX, dipY, z.rect)) {
+            return z.id;
+        }
+    }
+    return ConvertHitId::None;
+}
+
+void WaveformWindow::ExecuteConvertItem(ConvertHitId item) {
+    if (item == ConvertHitId::CancelConvert) {
+        if (convertBusy_) {
+            if (convertCancelFlag_) {
+                convertCancelFlag_->store(true, std::memory_order_release);
+            }
+        } else {
+            CloseConvertDialog();
+        }
+        return;
+    }
+    if (convertBusy_) {
+        return;
+    }
+
+    auto setFormat = [this](ableton_core::ConvertFormat fmt) {
+        convertOpts_.format = fmt;
+        if (fmt == ableton_core::ConvertFormat::Flac &&
+            (convertOpts_.bitDepth == ableton_core::PcmBitDepth::Int32 ||
+             convertOpts_.bitDepth == ableton_core::PcmBitDepth::Float32)) {
+            convertOpts_.bitDepth = ableton_core::PcmBitDepth::Int24;
+        }
+        UpdateConvertOutputExtension();
+        convertStatusText_.clear();
+        convertStatusIsError_ = false;
+    };
+
+    switch (item) {
+        case ConvertHitId::Close: CloseConvertDialog(); break;
+        case ConvertHitId::FormatWav:  setFormat(ableton_core::ConvertFormat::Wav); break;
+        case ConvertHitId::FormatFlac: setFormat(ableton_core::ConvertFormat::Flac); break;
+        case ConvertHitId::FormatAiff: setFormat(ableton_core::ConvertFormat::Aiff); break;
+        case ConvertHitId::FormatMp3:  setFormat(ableton_core::ConvertFormat::Mp3); break;
+        case ConvertHitId::FormatOgg:  setFormat(ableton_core::ConvertFormat::Ogg); break;
+
+        case ConvertHitId::Bit16:  convertOpts_.bitDepth = ableton_core::PcmBitDepth::Int16; break;
+        case ConvertHitId::Bit24:  convertOpts_.bitDepth = ableton_core::PcmBitDepth::Int24; break;
+        case ConvertHitId::Bit32:  convertOpts_.bitDepth = ableton_core::PcmBitDepth::Int32; break;
+        case ConvertHitId::Bit32f: convertOpts_.bitDepth = ableton_core::PcmBitDepth::Float32; break;
+
+        case ConvertHitId::FlacLevelDec:
+            convertOpts_.flacCompressionLevel = std::max(0, convertOpts_.flacCompressionLevel - 1);
+            break;
+        case ConvertHitId::FlacLevelInc:
+            convertOpts_.flacCompressionLevel = std::min(8, convertOpts_.flacCompressionLevel + 1);
+            break;
+
+        case ConvertHitId::Mp3ModeCbr: convertOpts_.mp3BitrateMode = ableton_core::Mp3BitrateMode::Cbr; break;
+        case ConvertHitId::Mp3ModeVbr: convertOpts_.mp3BitrateMode = ableton_core::Mp3BitrateMode::Vbr; break;
+        case ConvertHitId::Mp3Rate128: convertOpts_.mp3BitrateKbps = 128; break;
+        case ConvertHitId::Mp3Rate192: convertOpts_.mp3BitrateKbps = 192; break;
+        case ConvertHitId::Mp3Rate256: convertOpts_.mp3BitrateKbps = 256; break;
+        case ConvertHitId::Mp3Rate320: convertOpts_.mp3BitrateKbps = 320; break;
+        case ConvertHitId::Mp3Vbr0: convertOpts_.mp3VbrQuality = 0; break;
+        case ConvertHitId::Mp3Vbr2: convertOpts_.mp3VbrQuality = 2; break;
+        case ConvertHitId::Mp3Vbr4: convertOpts_.mp3VbrQuality = 4; break;
+        case ConvertHitId::Mp3Vbr6: convertOpts_.mp3VbrQuality = 6; break;
+        case ConvertHitId::Mp3Vbr8: convertOpts_.mp3VbrQuality = 8; break;
+
+        case ConvertHitId::OggQ02: convertOpts_.oggQuality = 0.2f; break;
+        case ConvertHitId::OggQ04: convertOpts_.oggQuality = 0.4f; break;
+        case ConvertHitId::OggQ06: convertOpts_.oggQuality = 0.6f; break;
+        case ConvertHitId::OggQ08: convertOpts_.oggQuality = 0.8f; break;
+        case ConvertHitId::OggQ10: convertOpts_.oggQuality = 1.0f; break;
+
+        case ConvertHitId::SrKeep: convertOpts_.targetSampleRate = 0; break;
+        case ConvertHitId::Sr441:  convertOpts_.targetSampleRate = 44100; break;
+        case ConvertHitId::Sr480:  convertOpts_.targetSampleRate = 48000; break;
+        case ConvertHitId::Sr882:  convertOpts_.targetSampleRate = 88200; break;
+        case ConvertHitId::Sr960:  convertOpts_.targetSampleRate = 96000; break;
+        case ConvertHitId::Sr192:  convertOpts_.targetSampleRate = 192000; break;
+
+        case ConvertHitId::ChKeep:   convertOpts_.channelMode = ableton_core::ChannelMode::Keep; break;
+        case ConvertHitId::ChMono:   convertOpts_.channelMode = ableton_core::ChannelMode::Mono; break;
+        case ConvertHitId::ChStereo: convertOpts_.channelMode = ableton_core::ChannelMode::Stereo; break;
+
+        case ConvertHitId::RangeFull: convertOpts_.useSelectionOnly = false; break;
+        case ConvertHitId::RangeSel:
+            if (HasSelection()) {
+                convertOpts_.useSelectionOnly = true;
+            }
+            break;
+
+        case ConvertHitId::NormOff: convertOpts_.normalize = false; break;
+        case ConvertHitId::Norm01:  convertOpts_.normalize = true; convertOpts_.normalizeTargetDbfs = -0.1f; break;
+        case ConvertHitId::Norm10:  convertOpts_.normalize = true; convertOpts_.normalizeTargetDbfs = -1.0f; break;
+        case ConvertHitId::Norm30:  convertOpts_.normalize = true; convertOpts_.normalizeTargetDbfs = -3.0f; break;
+        case ConvertHitId::Norm60:  convertOpts_.normalize = true; convertOpts_.normalizeTargetDbfs = -6.0f; break;
+
+        case ConvertHitId::ToggleMarkers:   convertOpts_.preserveMarkers = !convertOpts_.preserveMarkers; break;
+        case ConvertHitId::ToggleTags:      convertOpts_.preserveBpmKeyTags = !convertOpts_.preserveBpmKeyTags; break;
+        case ConvertHitId::ToggleOverwrite:
+            convertOpts_.overwriteExisting = !convertOpts_.overwriteExisting;
+            convertStatusText_.clear();
+            convertStatusIsError_ = false;
+            break;
+        case ConvertHitId::ToggleLoadAfter:
+            settings_.convertLoadAfter = !settings_.convertLoadAfter;
+            settings_.Save();
+            break;
+
+        case ConvertHitId::BrowsePath:   BrowseConvertOutputPath(); break;
+        case ConvertHitId::StartConvert: StartConvertAsync(); break;
+        default: break;
+    }
+}
+
+void WaveformWindow::DrawConvertOverlay(const LayoutMetrics& layout) {
+    // Dim translucent backdrop over the viewer pane
+    brush_->SetColor(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.54f));
+    renderTarget_->FillRectangle(layout.clientRect, brush_.Get());
+
+    const D2D1_RECT_F dlg = ComputeConvertDialogRect(layout);
+    const D2D1_ROUNDED_RECT dlgRr = D2D1::RoundedRect(dlg, 8.0f, 8.0f);
+
+    brush_->SetColor(theme_.toolbarBg);
+    renderTarget_->FillRoundedRectangle(dlgRr, brush_.Get());
+    brush_->SetColor(theme_.accent);
+    renderTarget_->DrawRoundedRectangle(dlgRr, brush_.Get(), 1.3f);
+
+    const float pad = 16.0f;
+    const float dlgW = dlg.right - dlg.left;
+    const float labelColW = (dlgW < 420.0f) ? 68.0f : 88.0f;
+    const auto zones = BuildConvertHitZones(dlg);
+
+    auto findZone = [&zones](ConvertHitId id) -> const ConvertHitZone* {
+        for (const auto& z : zones) {
+            if (z.id == id) return &z;
+        }
+        return nullptr;
+    };
+
+    auto drawPill = [&](ConvertHitId id, const wchar_t* label, bool active, bool accentAction = false) {
+        const ConvertHitZone* z = findZone(id);
+        if (!z) return;
+        const bool hovered = (hoveredConvertItem_ == id) && z->enabled;
+        D2D1_COLOR_F bg = theme_.buttonBg;
+        D2D1_COLOR_F fg = theme_.textPrimary;
+        if (!z->enabled) {
+            bg = theme_.buttonDisabled;
+            fg = theme_.textDisabled;
+        } else if (active || accentAction) {
+            bg = theme_.buttonActive;
+            fg = D2D1::ColorF(D2D1::ColorF::White);
+        } else if (hovered) {
+            bg = theme_.buttonHover;
+        }
+        const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(z->rect, 4.0f, 4.0f);
+        brush_->SetColor(bg);
+        renderTarget_->FillRoundedRectangle(rr, brush_.Get());
+        if (!active && !accentAction && z->enabled) {
+            brush_->SetColor(hovered ? theme_.accent : theme_.border);
+            renderTarget_->DrawRoundedRectangle(rr, brush_.Get(), 1.0f);
+        }
+        brush_->SetColor(fg);
+        smallBtnFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        renderTarget_->DrawTextW(label, static_cast<UINT32>(std::wcslen(label)), smallBtnFormat_.Get(), z->rect, brush_.Get());
+    };
+
+    auto drawRowLabel = [&](float y, const wchar_t* text) {
+        brush_->SetColor(theme_.textSecondary);
+        leftBodyFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        leftBodyFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        renderTarget_->DrawTextW(
+            text,
+            static_cast<UINT32>(std::wcslen(text)),
+            leftBodyFormat_.Get(),
+            D2D1::RectF(dlg.left + pad, y, dlg.left + pad + labelColW - 6.0f, y + 22.0f),
+            brush_.Get());
+    };
+
+    auto drawCheckbox = [&](ConvertHitId id, const wchar_t* label, bool checked) {
+        const ConvertHitZone* z = findZone(id);
+        if (!z) return;
+        const bool hovered = (hoveredConvertItem_ == id) && z->enabled;
+        if (hovered) {
+            brush_->SetColor(theme_.buttonHover);
+            renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(z->rect, 3.0f, 3.0f), brush_.Get());
+        }
+        const std::wstring text = std::wstring(checked ? L"[✓] " : L"[  ] ") + label;
+        brush_->SetColor(z->enabled ? theme_.textPrimary : theme_.textDisabled);
+        leftBodyFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        leftBodyFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        renderTarget_->DrawTextW(
+            text.c_str(),
+            static_cast<UINT32>(text.size()),
+            leftBodyFormat_.Get(),
+            D2D1::RectF(z->rect.left + 4.0f, z->rect.top, z->rect.right - 2.0f, z->rect.bottom),
+            brush_.Get());
+    };
+
+    // Header
+    headingTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+    brush_->SetColor(theme_.textPrimary);
+    renderTarget_->DrawTextW(
+        L"Convert / Export Audio",
+        22,
+        headingTextFormat_.Get(),
+        D2D1::RectF(dlg.left + pad, dlg.top + 10.0f, dlg.right - pad - 30.0f, dlg.top + 30.0f),
+        brush_.Get());
+
+    if (audioBuffer_) {
+        const std::wstring chStr = (audioBuffer_->channels == 1)
+            ? L"Mono"
+            : (audioBuffer_->channels == 2 ? L"Stereo" : std::format(L"{} ch", audioBuffer_->channels));
+        const std::wstring sub = std::format(
+            L"{}  •  {}  •  {:.1f} kHz  •  {}",
+            audioBuffer_->fileName,
+            audioBuffer_->formatLabel,
+            static_cast<double>(audioBuffer_->sampleRate) / 1000.0,
+            chStr);
+        brush_->SetColor(theme_.textSecondary);
+        leftBodyFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        renderTarget_->DrawTextW(
+            sub.c_str(),
+            static_cast<UINT32>(sub.size()),
+            leftBodyFormat_.Get(),
+            D2D1::RectF(dlg.left + pad, dlg.top + 30.0f, dlg.right - pad - 30.0f, dlg.top + 48.0f),
+            brush_.Get());
+    }
+
+    drawPill(ConvertHitId::Close, L"×", false);
+
+    brush_->SetColor(theme_.border);
+    renderTarget_->DrawLine(
+        D2D1::Point2F(dlg.left + pad, dlg.top + 50.0f),
+        D2D1::Point2F(dlg.right - pad, dlg.top + 50.0f),
+        brush_.Get(),
+        1.0f);
+
+    float y = dlg.top + 58.0f;
+    constexpr float rowStep = 30.0f;
+
+    // Row 1: Format
+    drawRowLabel(y, L"Format");
+    drawPill(ConvertHitId::FormatWav,  L"WAV",  convertOpts_.format == ableton_core::ConvertFormat::Wav);
+    drawPill(ConvertHitId::FormatFlac, L"FLAC", convertOpts_.format == ableton_core::ConvertFormat::Flac);
+    drawPill(ConvertHitId::FormatAiff, L"AIFF", convertOpts_.format == ableton_core::ConvertFormat::Aiff);
+    drawPill(ConvertHitId::FormatMp3,  L"MP3",  convertOpts_.format == ableton_core::ConvertFormat::Mp3);
+    drawPill(ConvertHitId::FormatOgg,  L"OGG",  convertOpts_.format == ableton_core::ConvertFormat::Ogg);
+    y += rowStep;
+
+    // Row 2: Format-specific settings
+    if (convertOpts_.format == ableton_core::ConvertFormat::Wav ||
+        convertOpts_.format == ableton_core::ConvertFormat::Aiff) {
+        drawRowLabel(y, L"Bit Depth");
+        drawPill(ConvertHitId::Bit16,  L"16-bit",    convertOpts_.bitDepth == ableton_core::PcmBitDepth::Int16);
+        drawPill(ConvertHitId::Bit24,  L"24-bit",    convertOpts_.bitDepth == ableton_core::PcmBitDepth::Int24);
+        drawPill(ConvertHitId::Bit32,  L"32-bit",    convertOpts_.bitDepth == ableton_core::PcmBitDepth::Int32);
+        drawPill(ConvertHitId::Bit32f, L"32f Float", convertOpts_.bitDepth == ableton_core::PcmBitDepth::Float32);
+    } else if (convertOpts_.format == ableton_core::ConvertFormat::Flac) {
+        drawRowLabel(y, L"FLAC");
+        drawPill(ConvertHitId::Bit16, L"16-bit", convertOpts_.bitDepth == ableton_core::PcmBitDepth::Int16);
+        drawPill(ConvertHitId::Bit24, L"24-bit", convertOpts_.bitDepth == ableton_core::PcmBitDepth::Int24);
+        if (const auto* decZ = findZone(ConvertHitId::FlacLevelDec)) {
+            brush_->SetColor(theme_.textSecondary);
+            smallBtnFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+            renderTarget_->DrawTextW(
+                L"Comp:",
+                5,
+                smallBtnFormat_.Get(),
+                D2D1::RectF(decZ->rect.left - 44.0f, y, decZ->rect.left - 4.0f, y + 22.0f),
+                brush_.Get());
+            drawPill(ConvertHitId::FlacLevelDec, L"-", false);
+            const std::wstring lvlStr = std::to_wstring(convertOpts_.flacCompressionLevel);
+            brush_->SetColor(theme_.textPrimary);
+            smallBtnFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            renderTarget_->DrawTextW(
+                lvlStr.c_str(),
+                static_cast<UINT32>(lvlStr.size()),
+                smallBtnFormat_.Get(),
+                D2D1::RectF(decZ->rect.right, y, decZ->rect.right + 24.0f, y + 22.0f),
+                brush_.Get());
+            drawPill(ConvertHitId::FlacLevelInc, L"+", false);
+        }
+    } else if (convertOpts_.format == ableton_core::ConvertFormat::Mp3) {
+        drawRowLabel(y, L"MP3");
+        drawPill(ConvertHitId::Mp3ModeCbr, L"CBR", convertOpts_.mp3BitrateMode == ableton_core::Mp3BitrateMode::Cbr);
+        drawPill(ConvertHitId::Mp3ModeVbr, L"VBR", convertOpts_.mp3BitrateMode == ableton_core::Mp3BitrateMode::Vbr);
+        if (convertOpts_.mp3BitrateMode == ableton_core::Mp3BitrateMode::Cbr) {
+            drawPill(ConvertHitId::Mp3Rate128, L"128k", convertOpts_.mp3BitrateKbps == 128);
+            drawPill(ConvertHitId::Mp3Rate192, L"192k", convertOpts_.mp3BitrateKbps == 192);
+            drawPill(ConvertHitId::Mp3Rate256, L"256k", convertOpts_.mp3BitrateKbps == 256);
+            drawPill(ConvertHitId::Mp3Rate320, L"320k", convertOpts_.mp3BitrateKbps == 320);
+        } else {
+            drawPill(ConvertHitId::Mp3Vbr0, L"V0", convertOpts_.mp3VbrQuality == 0);
+            drawPill(ConvertHitId::Mp3Vbr2, L"V2", convertOpts_.mp3VbrQuality == 2);
+            drawPill(ConvertHitId::Mp3Vbr4, L"V4", convertOpts_.mp3VbrQuality == 4);
+            drawPill(ConvertHitId::Mp3Vbr6, L"V6", convertOpts_.mp3VbrQuality == 6);
+            drawPill(ConvertHitId::Mp3Vbr8, L"V8", convertOpts_.mp3VbrQuality == 8);
+        }
+    } else {
+        drawRowLabel(y, L"Quality");
+        drawPill(ConvertHitId::OggQ02, L"Q0.2", std::fabs(convertOpts_.oggQuality - 0.2f) < 0.05f);
+        drawPill(ConvertHitId::OggQ04, L"Q0.4", std::fabs(convertOpts_.oggQuality - 0.4f) < 0.05f);
+        drawPill(ConvertHitId::OggQ06, L"Q0.6", std::fabs(convertOpts_.oggQuality - 0.6f) < 0.05f);
+        drawPill(ConvertHitId::OggQ08, L"Q0.8", std::fabs(convertOpts_.oggQuality - 0.8f) < 0.05f);
+        drawPill(ConvertHitId::OggQ10, L"Q1.0", std::fabs(convertOpts_.oggQuality - 1.0f) < 0.05f);
+    }
+    y += rowStep;
+
+    // Row 3: Sample Rate
+    drawRowLabel(y, L"Sample Rate");
+    drawPill(ConvertHitId::SrKeep, L"Keep",  convertOpts_.targetSampleRate == 0);
+    drawPill(ConvertHitId::Sr441,  L"44.1k", convertOpts_.targetSampleRate == 44100);
+    drawPill(ConvertHitId::Sr480,  L"48k",   convertOpts_.targetSampleRate == 48000);
+    drawPill(ConvertHitId::Sr882,  L"88.2k", convertOpts_.targetSampleRate == 88200);
+    drawPill(ConvertHitId::Sr960,  L"96k",   convertOpts_.targetSampleRate == 96000);
+    drawPill(ConvertHitId::Sr192,  L"192k",  convertOpts_.targetSampleRate == 192000);
+    y += rowStep;
+
+    // Row 4: Channels
+    drawRowLabel(y, L"Channels");
+    drawPill(ConvertHitId::ChKeep,   L"Keep",   convertOpts_.channelMode == ableton_core::ChannelMode::Keep);
+    drawPill(ConvertHitId::ChMono,   L"Mono",   convertOpts_.channelMode == ableton_core::ChannelMode::Mono);
+    drawPill(ConvertHitId::ChStereo, L"Stereo", convertOpts_.channelMode == ableton_core::ChannelMode::Stereo);
+    if (convertOpts_.format == ableton_core::ConvertFormat::Mp3 &&
+        audioBuffer_ && audioBuffer_->sampleRate > 48000 && convertOpts_.targetSampleRate == 0) {
+        const float noteLeft = dlg.left + pad + labelColW + 178.0f;
+        if (noteLeft + 140.0f <= dlg.right - pad) {
+            brush_->SetColor(theme_.marker);
+            smallBtnFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+            renderTarget_->DrawTextW(
+                L"MP3 auto-resamples to <= 48 kHz",
+                31,
+                smallBtnFormat_.Get(),
+                D2D1::RectF(noteLeft, y, dlg.right - pad, y + 22.0f),
+                brush_.Get());
+        }
+    }
+    y += rowStep;
+
+    // Row 5: Range
+    drawRowLabel(y, L"Range");
+    drawPill(ConvertHitId::RangeFull, L"Full File", !convertOpts_.useSelectionOnly || !HasSelection());
+    drawPill(ConvertHitId::RangeSel,  L"Selection", convertOpts_.useSelectionOnly && HasSelection());
+    y += rowStep;
+
+    // Row 6: Normalize
+    drawRowLabel(y, L"Normalize");
+    drawPill(ConvertHitId::NormOff, L"Off",     !convertOpts_.normalize);
+    drawPill(ConvertHitId::Norm01,  L"-0.1 dB", convertOpts_.normalize && std::fabs(convertOpts_.normalizeTargetDbfs - (-0.1f)) < 0.1f);
+    drawPill(ConvertHitId::Norm10,  L"-1.0 dB", convertOpts_.normalize && std::fabs(convertOpts_.normalizeTargetDbfs - (-1.0f)) < 0.1f);
+    drawPill(ConvertHitId::Norm30,  L"-3.0 dB", convertOpts_.normalize && std::fabs(convertOpts_.normalizeTargetDbfs - (-3.0f)) < 0.1f);
+    drawPill(ConvertHitId::Norm60,  L"-6.0 dB", convertOpts_.normalize && std::fabs(convertOpts_.normalizeTargetDbfs - (-6.0f)) < 0.1f);
+    y += rowStep + 4.0f;
+
+    // Checkboxes (2x2 grid)
+    drawCheckbox(ConvertHitId::ToggleMarkers,   L"Preserve cue markers (WAV)",     convertOpts_.preserveMarkers);
+    drawCheckbox(ConvertHitId::ToggleTags,      L"Preserve BPM/Key tags",          convertOpts_.preserveBpmKeyTags);
+    drawCheckbox(ConvertHitId::ToggleOverwrite, L"Overwrite existing file",        convertOpts_.overwriteExisting);
+    drawCheckbox(ConvertHitId::ToggleLoadAfter, L"Load converted file afterwards", settings_.convertLoadAfter);
+    y += 24.0f + 32.0f;
+
+    // Save As path box
+    brush_->SetColor(theme_.textSecondary);
+    leftBodyFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    leftBodyFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+    renderTarget_->DrawTextW(
+        L"Save As (defaults to current folder — click to browse)",
+        54,
+        leftBodyFormat_.Get(),
+        D2D1::RectF(dlg.left + pad, y - 2.0f, dlg.right - pad, y + 14.0f),
+        brush_.Get());
+
+    if (const auto* pathZ = findZone(ConvertHitId::BrowsePath)) {
+        const bool hovered = (hoveredConvertItem_ == ConvertHitId::BrowsePath) && pathZ->enabled;
+        const D2D1_ROUNDED_RECT boxRr = D2D1::RoundedRect(pathZ->rect, 4.0f, 4.0f);
+        brush_->SetColor(theme_.canvasBg);
+        renderTarget_->FillRoundedRectangle(boxRr, brush_.Get());
+        brush_->SetColor(hovered ? theme_.accent : theme_.border);
+        renderTarget_->DrawRoundedRectangle(boxRr, brush_.Get(), 1.0f);
+
+        const float browseW = 74.0f;
+        const D2D1_RECT_F browseBtnR = D2D1::RectF(pathZ->rect.right - browseW, pathZ->rect.top, pathZ->rect.right, pathZ->rect.bottom);
+        const D2D1_ROUNDED_RECT brRr = D2D1::RoundedRect(browseBtnR, 4.0f, 4.0f);
+        brush_->SetColor(hovered ? theme_.buttonHover : theme_.buttonBg);
+        renderTarget_->FillRoundedRectangle(brRr, brush_.Get());
+        brush_->SetColor(theme_.border);
+        renderTarget_->DrawRoundedRectangle(brRr, brush_.Get(), 1.0f);
+        brush_->SetColor(theme_.textPrimary);
+        smallBtnFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        renderTarget_->DrawTextW(L"Browse...", 9, smallBtnFormat_.Get(), browseBtnR, brush_.Get());
+
+        // Front-truncate long paths so filename & extension stay clearly visible.
+        const D2D1_RECT_F textR = D2D1::RectF(pathZ->rect.left + 8.0f, pathZ->rect.top, browseBtnR.left - 8.0f, pathZ->rect.bottom);
+        const float textW = std::max(40.0f, textR.right - textR.left);
+        const size_t maxChars = std::max<size_t>(18, static_cast<size_t>(textW / 6.3f));
+        std::wstring displayPath = convertOpts_.outputPath;
+        if (displayPath.size() > maxChars) {
+            displayPath = L"..." + displayPath.substr(displayPath.size() - (maxChars - 3));
+        }
+
+        brush_->SetColor(theme_.textPrimary);
+        monoTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        renderTarget_->DrawTextW(
+            displayPath.c_str(),
+            static_cast<UINT32>(displayPath.size()),
+            monoTextFormat_.Get(),
+            textR,
+            brush_.Get());
+    }
+
+    // Footer divider & buttons
+    const float footerTop = dlg.bottom - pad - 36.0f;
+    brush_->SetColor(theme_.border);
+    renderTarget_->DrawLine(
+        D2D1::Point2F(dlg.left + pad, footerTop),
+        D2D1::Point2F(dlg.right - pad, footerTop),
+        brush_.Get(),
+        1.0f);
+
+    if (!convertStatusText_.empty()) {
+        brush_->SetColor(convertStatusIsError_ ? theme_.clipWarning : theme_.accent);
+        leftBodyFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        leftBodyFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        renderTarget_->DrawTextW(
+            convertStatusText_.c_str(),
+            static_cast<UINT32>(convertStatusText_.size()),
+            leftBodyFormat_.Get(),
+            D2D1::RectF(dlg.left + pad, footerTop + 6.0f, dlg.right - pad - 180.0f, dlg.bottom - pad),
+            brush_.Get());
+    }
+
+    drawPill(ConvertHitId::CancelConvert, convertBusy_ ? L"Abort" : L"Cancel", false);
+    drawPill(ConvertHitId::StartConvert, convertBusy_ ? L"Working..." : L"Convert", false, !convertBusy_);
+
+    leftBodyFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
 }
 
 } // namespace viewer

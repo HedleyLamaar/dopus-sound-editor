@@ -27,12 +27,12 @@ constexpr GUID kPluginGuid = {
     {0x9b, 0x18, 0xc4, 0xf2, 0xa7, 0xd5, 0xe8, 0x31}
 };
 
-constexpr DWORD kPluginVersionHigh = 0x00000007; // 0.7
-constexpr DWORD kPluginVersionLow  = 0x00010000; // .1.0
+constexpr DWORD kPluginVersionHigh = 0x00000008; // 0.8
+constexpr DWORD kPluginVersionLow  = 0x00000000; // .0.0
 
-constexpr std::wstring_view kHandledExtensions = L".wav;.wave;.flac;.aiff;.aif;.aifc;.mp3;.als";
+constexpr std::wstring_view kHandledExtensions = L".wav;.wave;.flac;.aiff;.aif;.aifc;.mp3;.ogg;.als";
 constexpr std::wstring_view kPluginName        = L"Ableton Waveform Viewer";
-constexpr std::wstring_view kPluginDescription = L"Direct2D audio waveform, quick DSP, drag-to-Ableton, WASAPI audition & .als Project X-Ray viewer.";
+constexpr std::wstring_view kPluginDescription = L"Direct2D audio waveform, quick DSP, format converter, drag-to-Ableton, WASAPI audition & .als Project X-Ray viewer.";
 constexpr std::wstring_view kPluginCopyright   = L"DOpus Ableton Suite";
 constexpr std::wstring_view kPluginUrl         = L"";
 

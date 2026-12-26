@@ -2,6 +2,7 @@
 
 #include "ableton_core/als_parser.h"
 #include "ableton_core/audio_buffer.h"
+#include "ableton_core/audio_converter.h"
 #include "ableton_core/audio_dsp.h"
 #include "ableton_core/spectrogram.h"
 #include "viewer/settings.h"
@@ -104,12 +105,68 @@ private:
         MarkerSplit,
         Undo,
         Save,
+        Convert,
         Settings,
         InfoBadge,
         AlsOpenLive,
         AlsMissingDir,
         AlsCopyList,
         AlsSaveTxt
+    };
+
+    enum class ConvertHitId {
+        None,
+        Close,
+        FormatWav,
+        FormatFlac,
+        FormatAiff,
+        FormatMp3,
+        FormatOgg,
+        Bit16,
+        Bit24,
+        Bit32,
+        Bit32f,
+        FlacLevelDec,
+        FlacLevelInc,
+        Mp3ModeCbr,
+        Mp3ModeVbr,
+        Mp3Rate128,
+        Mp3Rate192,
+        Mp3Rate256,
+        Mp3Rate320,
+        Mp3Vbr0,
+        Mp3Vbr2,
+        Mp3Vbr4,
+        Mp3Vbr6,
+        Mp3Vbr8,
+        OggQ02,
+        OggQ04,
+        OggQ06,
+        OggQ08,
+        OggQ10,
+        SrKeep,
+        Sr441,
+        Sr480,
+        Sr882,
+        Sr960,
+        Sr192,
+        ChKeep,
+        ChMono,
+        ChStereo,
+        RangeFull,
+        RangeSel,
+        NormOff,
+        Norm01,
+        Norm10,
+        Norm30,
+        Norm60,
+        ToggleMarkers,
+        ToggleTags,
+        ToggleOverwrite,
+        ToggleLoadAfter,
+        BrowsePath,
+        StartConvert,
+        CancelConvert
     };
 
     enum class SettingsTab {
@@ -177,6 +234,12 @@ private:
         D2D1_RECT_F rect{};
     };
 
+    struct ConvertHitZone {
+        ConvertHitId id = ConvertHitId::None;
+        D2D1_RECT_F rect{};
+        bool enabled = true;
+    };
+
     struct PendingLoadDelivery {
         uint64_t generation = 0;
         ViewMode mode = ViewMode::Audio;
@@ -190,15 +253,15 @@ private:
         D2D1_RECT_F clientRect{};
         D2D1_RECT_F transportBarRect{};
         D2D1_RECT_F dspBarRect{};
+        D2D1_RECT_F bottomBarRect{};
         D2D1_RECT_F timeTextRect{};
-        D2D1_RECT_F specTextRect{};
         D2D1_RECT_F toastTextRect{};
         D2D1_RECT_F rulerRect{};
         D2D1_RECT_F canvasRect{};
         D2D1_RECT_F infoBadgeRect{};
+        D2D1_RECT_F infoSummaryRect{};
         D2D1_RECT_F infoFontDecRect{};
         D2D1_RECT_F infoFontIncRect{};
-        bool compactInfoMode = false;
         std::vector<ToolbarButton> buttons;
     };
 
@@ -281,18 +344,33 @@ private:
     void ResetTooltipTimer(ButtonId hovered);
     void HideTooltip() noexcept;
 
+    // Convert / Export overlay actions
+    void OpenConvertDialog();
+    void CloseConvertDialog() noexcept;
+    void UpdateConvertOutputExtension();
+    void BrowseConvertOutputPath();
+    void StartConvertAsync();
+    void CancelActiveConvert();
+    void ApplyPendingConvertResult();
+    [[nodiscard]] D2D1_RECT_F ComputeConvertDialogRect(const LayoutMetrics& layout) const noexcept;
+    [[nodiscard]] std::vector<ConvertHitZone> BuildConvertHitZones(const D2D1_RECT_F& dlg) const;
+    [[nodiscard]] ConvertHitId HitTestConvert(float dipX, float dipY, const D2D1_RECT_F& dlg) const;
+    void ExecuteConvertItem(ConvertHitId item);
+
     // Rendering
     void Render();
     void DrawToolbarBars(const LayoutMetrics& layout);
     void DrawButton(const ToolbarButton& btn);
+    void DrawGearIcon(const D2D1_RECT_F& rect, const D2D1_COLOR_F& strokeColor, const D2D1_COLOR_F& holeColor);
     void DrawRuler(const LayoutMetrics& layout);
     void DrawWaveform(const LayoutMetrics& layout);
     void DrawMarkers(const LayoutMetrics& layout);
-    void DrawInfoBadgeAndPopup(const LayoutMetrics& layout);
+    void DrawBottomFooterAndInfoCard(const LayoutMetrics& layout);
     void DrawCenterMessage(const D2D1_RECT_F& rect, std::wstring_view text, bool isError);
     void DrawAlsXRayView();
     void DrawTooltipOverlay(const LayoutMetrics& layout);
     void DrawSettingsPopover(const LayoutMetrics& layout);
+    void DrawConvertOverlay(const LayoutMetrics& layout);
 
     // Async load coordination
     void CancelActiveLoad();
@@ -301,6 +379,7 @@ private:
 
     static constexpr UINT kMsgLoadComplete = WM_APP + 0x410;
     static constexpr UINT kMsgPlaybackState = WM_APP + 0x411;
+    static constexpr UINT kMsgConvertComplete = WM_APP + 0x412;
     static constexpr UINT_PTR kPlayheadTimerId = 1;
     static constexpr UINT_PTR kToastTimerId = 2;
     static constexpr UINT_PTR kTooltipTimerId = 3;
@@ -375,6 +454,18 @@ private:
     bool tooltipVisible_ = false;
     ButtonId tooltipButton_ = ButtonId::None;
     std::array<COLORREF, 16> customPalette_{};
+
+    // Convert overlay state & background worker
+    bool convertOpen_ = false;
+    bool convertBusy_ = false;
+    std::wstring convertStatusText_;
+    bool convertStatusIsError_ = false;
+    ableton_core::ConvertOptions convertOpts_{};
+    ConvertHitId hoveredConvertItem_ = ConvertHitId::None;
+    std::shared_ptr<std::atomic<bool>> convertCancelFlag_;
+    std::jthread convertThread_;
+    std::mutex pendingConvertMutex_;
+    std::unique_ptr<ableton_core::ConvertResult> pendingConvertResult_;
 
     ButtonId hoveredButton_ = ButtonId::None;
     PointerMode pointerMode_ = PointerMode::None;

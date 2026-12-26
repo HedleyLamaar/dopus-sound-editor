@@ -18,7 +18,8 @@ struct ViewerSettings {
     bool microFadesOnDrag = true;
     bool loudnessMatchEnabled = false;
     bool autoSaveBpmKeyMetadata = false;
-    bool infoBoxOpen = true;                // Bottom-left info box defaults open when active
+    bool infoBoxOpen = true;                // Info card defaults open when active; collapsible from bottom-right footer
+    bool convertLoadAfter = false;          // Load converted file in viewer after conversion completes
     float normalizeTargetDbfs = -0.1f;      // -0.1f, -1.0f, -3.0f, or -6.0f
     float stripSilenceThresholdDbfs = -48.0f; // -60, -48, -36, -24
     float stripSilencePadMs = 5.0f;         // 0, 5, 10, 20
@@ -68,6 +69,7 @@ struct ViewerSettings {
         loudnessMatchEnabled = ::GetPrivateProfileIntW(L"Viewer", L"LoudnessMatchEnabled", 0, path.c_str()) != 0;
         autoSaveBpmKeyMetadata = ::GetPrivateProfileIntW(L"Viewer", L"AutoSaveBpmKeyMetadata", 0, path.c_str()) != 0;
         infoBoxOpen = ::GetPrivateProfileIntW(L"Viewer", L"InfoBoxOpen", 1, path.c_str()) != 0;
+        convertLoadAfter = ::GetPrivateProfileIntW(L"Viewer", L"ConvertLoadAfter", 0, path.c_str()) != 0;
 
         const int normTenths = static_cast<int>(
             ::GetPrivateProfileIntW(L"Viewer", L"NormalizeTargetTenthsDb", static_cast<UINT>(-1), path.c_str()));
@@ -123,6 +125,7 @@ struct ViewerSettings {
         writeInt(L"LoudnessMatchEnabled", loudnessMatchEnabled ? 1 : 0);
         writeInt(L"AutoSaveBpmKeyMetadata", autoSaveBpmKeyMetadata ? 1 : 0);
         writeInt(L"InfoBoxOpen", infoBoxOpen ? 1 : 0);
+        writeInt(L"ConvertLoadAfter", convertLoadAfter ? 1 : 0);
         writeInt(L"NormalizeTargetTenthsDb", static_cast<int>(normalizeTargetDbfs * 10.0f));
         writeInt(L"StripSilenceThresholdDb", static_cast<int>(stripSilenceThresholdDbfs));
         writeInt(L"StripSilencePadMs", static_cast<int>(stripSilencePadMs));
