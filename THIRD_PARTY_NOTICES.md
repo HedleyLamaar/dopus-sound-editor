@@ -1,6 +1,6 @@
 # Third-Party Notices & Attributions
 
-**DOpus Ableton Suite** (x64 Windows) builds upon and statically links the following third-party open-source libraries and platform SDKs. Their respective licenses apply to those components.
+**DOpus Sound Editor for Ableton** (x64 Windows) builds upon and statically links the following third-party open-source libraries and platform SDKs. Their respective licenses apply to those components.
 
 | Component | Purpose | License | Project / Notes |
 |---|---|---|---|
@@ -21,4 +21,4 @@ Uses standard Windows 10/11 SDK components: Direct2D (`d2d1.lib`), DirectWrite (
 ### Trademarks
 - *Directory Opus* is a trademark of GPSoftware.
 - *Ableton* and *Ableton Live* are trademarks of Ableton AG.
-- *DOpus Ableton Suite* is an independent community project by Berkeley Goodloe and is not affiliated with or endorsed by GPSoftware or Ableton AG.
+- *DOpus Sound Editor for Ableton* is an independent community project by Berkeley Goodloe and is not affiliated with or endorsed by GPSoftware or Ableton AG.

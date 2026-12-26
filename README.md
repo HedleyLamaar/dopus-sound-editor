@@ -1,4 +1,4 @@
-# DOpus Ableton Suite (v1.0.0)
+# DOpus Sound Editor for Ableton v1.0.0 (Windows x64)
 
 Production-grade **Viewer Plugin DLL**, **companion CLI helper**, and **JScript Add-in** for **Directory Opus 13** (**Windows 10 / Windows 11 x64 only**) tailored to **Ableton Live 12**.
 
@@ -10,7 +10,7 @@ Production-grade **Viewer Plugin DLL**, **companion CLI helper**, and **JScript 
 
 ## Install (End Users)
 
-1. Download the latest **`DOpusAbletonSuite-Setup-x64-v1.0.0.exe`** from the [GitHub Releases](https://github.com/HedleyLamaar/dopus-ableton-suite/releases) page.
+1. Download the latest **`DOpusSoundEditorForAbleton-Setup-x64-v1.0.0.exe`** from the [GitHub Releases](https://github.com/HedleyLamaar/dopus-ableton-suite/releases) page.
 2. Run the setup wizard (requires Administrator privileges to install into `C:\Program Files\GPSoftware\Directory Opus\Viewers\`).
    - Automatically detects your Directory Opus 13 install folder from the registry.
    - Removes any legacy `%AppData%\GPSoftware\Directory Opus\Viewers\dopus_ableton_viewer.dll` copy to prevent duplicates.
@@ -20,7 +20,7 @@ Production-grade **Viewer Plugin DLL**, **companion CLI helper**, and **JScript 
    - **Viewer Plugin DLL (`dopus_ableton_viewer.dll`)** — required core waveform/X-Ray viewer.
    - **Script Add-in & CLI Helper (`AbletonSuite.js` + `ableton_cli.exe`)** — custom columns, `.asd` sidecar sync, and batch silence slicing.
 
-To uninstall, use **Windows Settings → Apps → Installed apps → DOpus Ableton Suite**.
+To uninstall, use **Windows Settings → Apps → Installed apps → DOpus Sound Editor for Ableton**.
 
 ---
 
@@ -63,7 +63,7 @@ cmake --build --preset x64-release
 powershell -ExecutionPolicy Bypass -File "scripts\deploy_plugin.ps1" -SkipBuild
 ```
 
-To build the distributable x64 installer (`dist\DOpusAbletonSuite-Setup-x64-v1.0.0.exe`):
+To build the distributable x64 installer (`dist\DOpusSoundEditorForAbleton-Setup-x64-v1.0.0.exe`):
 ```bat
 powershell -ExecutionPolicy Bypass -File "scripts\build_installer.ps1" -SkipBuild
 ```
@@ -71,7 +71,7 @@ powershell -ExecutionPolicy Bypass -File "scripts\build_installer.ps1" -SkipBuil
 ### Publishing Updates
 When releasing a new version:
 1. Update the version constants in `viewer_plugin\include\viewer\app_info.h`, `CMakeLists.txt`, `script_addin\AbletonSuite.js`, and `version.json`.
-2. Build and generate `dist\DOpusAbletonSuite-Setup-x64-vX.Y.Z.exe`.
+2. Build and generate `dist\DOpusSoundEditorForAbleton-Setup-x64-vX.Y.Z.exe`.
 3. Create a GitHub Release tagged **`vX.Y.Z`** and attach the installer `.exe` (existing plugins automatically detect the newer release and show the **Update Available** banner).
 
 ---

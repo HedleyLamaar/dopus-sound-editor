@@ -42,7 +42,7 @@ struct UpdateCheckResult {
     uint16_t curPatch) noexcept;
 
 // Checks GitHub Releases API (releases/latest) and version.json on main branch
-// for a newer version of DOpus Ableton Suite.
+// for a newer version of DOpus Sound Editor for Ableton.
 [[nodiscard]] UpdateCheckResult CheckGitHubForUpdates(
     const std::shared_ptr<CancelableWinHttp>& cancelCtrl);
 

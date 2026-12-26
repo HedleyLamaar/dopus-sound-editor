@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Builds the distributable Windows 10/11 x64 Inno Setup installer for DOpus Ableton Suite.
+    Builds the distributable Windows 10/11 x64 Inno Setup installer for DOpus Sound Editor for Ableton.
 .DESCRIPTION
     Reads the current version from version.json, optionally configures and builds
     dopus_ableton_viewer.dll and ableton_cli.exe, locates Inno Setup 6 (installing via
@@ -37,7 +37,7 @@ if ([string]::IsNullOrWhiteSpace($AppVersion)) {
     throw "Missing 'version' field in '$VersionFile'."
 }
 
-Write-Host "==> Packaging DOpus Ableton Suite v$AppVersion (Windows x64)" -ForegroundColor Cyan
+Write-Host "==> Packaging DOpus Sound Editor for Ableton v$AppVersion (Windows x64)" -ForegroundColor Cyan
 
 if (-not $SkipBuild) {
     Push-Location $RepoRoot
@@ -109,7 +109,7 @@ if ($LASTEXITCODE -ne 0) {
     throw "ISCC.exe failed (exit $LASTEXITCODE)."
 }
 
-$InstallerPath = Join-Path $DistDir "DOpusAbletonSuite-Setup-x64-v$AppVersion.exe"
+$InstallerPath = Join-Path $DistDir "DOpusSoundEditorForAbleton-Setup-x64-v$AppVersion.exe"
 if (-not (Test-Path $InstallerPath)) {
     throw "Expected installer not found at '$InstallerPath'."
 }

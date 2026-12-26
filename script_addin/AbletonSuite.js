@@ -1,7 +1,7 @@
 // AbletonSuite.js — Directory Opus 13 Script Add-in (Windows Active Scripting JScript / ES5)
 // Author: Berkeley Goodloe (https://github.com/HedleyLamaar/dopus-ableton-suite)
 // Platform: Windows 10 / 11 (x64 only). License: AS-IS Use Policy — see LICENSE.md.
-// Companions the native C++20 Ableton Waveform Viewer DLL and ableton_cli.exe helper.
+// Companions the native C++20 DOpus Sound Editor for Ableton Viewer DLL and ableton_cli.exe helper.
 //
 // Features:
 //   - Custom sortable multi-columns (SQLite WAL cached via ableton_cli.exe, zero UI blocking):
@@ -11,7 +11,7 @@
 //               AbletonMoveWithAsd, AbletonDeleteWithAsd, AbletonCleanOrphanAsd
 
 function OnInit(initData) {
-    initData.name = "Ableton Live 12 Suite";
+    initData.name = "DOpus Sound Editor for Ableton";
     initData.version = "1.0.0";
     initData.copyright = "Berkeley Goodloe";
     initData.url = "https://github.com/HedleyLamaar/dopus-ableton-suite";

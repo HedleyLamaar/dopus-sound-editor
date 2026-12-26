@@ -121,7 +121,7 @@ bool HttpGetUtf8(
         return false;
     }
 
-    const std::wstring userAgent = std::format(L"DOpus-Ableton-Suite/{}", kAppVersionString);
+    const std::wstring userAgent = std::format(L"DOpus-Sound-Editor-for-Ableton/{}", kAppVersionString);
     HINTERNET hSession = ::WinHttpOpen(
         userAgent.c_str(),
         WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,

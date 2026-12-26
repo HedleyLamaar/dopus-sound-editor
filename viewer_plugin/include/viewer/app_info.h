@@ -17,8 +17,8 @@ inline constexpr DWORD kAppVersionLow =
     (static_cast<DWORD>(kAppVersionPatch) << 16);
 
 inline constexpr std::wstring_view kAppVersionString = L"1.0.0";
-inline constexpr std::wstring_view kAppName = L"Ableton Waveform Viewer";
-inline constexpr std::wstring_view kSuiteName = L"DOpus Ableton Suite";
+inline constexpr std::wstring_view kAppName = L"DOpus Sound Editor for Ableton";
+inline constexpr std::wstring_view kSuiteName = L"DOpus Sound Editor for Ableton";
 inline constexpr std::wstring_view kAuthorName = L"Berkeley Goodloe";
 inline constexpr std::wstring_view kGitHubOwner = L"HedleyLamaar";
 inline constexpr std::wstring_view kGitHubRepo = L"dopus-ableton-suite";

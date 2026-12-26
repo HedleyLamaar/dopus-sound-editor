@@ -1,4 +1,4 @@
-; DOpus Ableton Suite - Inno Setup 6 Installer Script (Windows 10/11 x64 only)
+; DOpus Sound Editor for Ableton - Inno Setup 6 Installer Script (Windows 10/11 x64 only)
 ; Author: Berkeley Goodloe (@HedleyLamaar)
 ; Repository: https://github.com/HedleyLamaar/dopus-ableton-suite
 
@@ -10,7 +10,7 @@
   #define BuildDir GetEnv("LOCALAPPDATA") + "\dopus-ableton-build\x64-release"
 #endif
 
-#define MyAppName "DOpus Ableton Suite"
+#define MyAppName "DOpus Sound Editor for Ableton"
 #define MyAppPublisher "Berkeley Goodloe"
 #define MyAppURL "https://github.com/HedleyLamaar/dopus-ableton-suite"
 #define MyAppSupportURL "https://github.com/HedleyLamaar/dopus-ableton-suite/issues"
@@ -19,7 +19,7 @@
 AppId={{6B4C89E1-7A2F-4E3D-9B18-C4F2A7D5E831}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
-AppVerName={#MyAppName} {#MyAppVersion} (x64)
+AppVerName={#MyAppName} v{#MyAppVersion} (Windows x64)
 AppPublisher={#MyAppPublisher}
 AppPublisherURL={#MyAppURL}
 AppSupportURL={#MyAppSupportURL}
@@ -44,11 +44,11 @@ DirExistsWarning=no
 DisableProgramGroupPage=yes
 UsePreviousAppDir=yes
 UninstallFilesDir={localappdata}\DOpusAbletonSuite\Uninstall
-UninstallDisplayName={#MyAppName} {#MyAppVersion} (x64)
+UninstallDisplayName={#MyAppName} v{#MyAppVersion} (Windows x64)
 UninstallDisplayIcon={app}\dopus.exe
 
 OutputDir=..\dist
-OutputBaseFilename=DOpusAbletonSuite-Setup-x64-v{#MyAppVersion}
+OutputBaseFilename=DOpusSoundEditorForAbleton-Setup-x64-v{#MyAppVersion}
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
