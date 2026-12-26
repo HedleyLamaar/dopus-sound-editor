@@ -400,6 +400,12 @@ private:
     void DrawTooltipOverlay(const LayoutMetrics& layout);
     void DrawSettingsPopover(const LayoutMetrics& layout);
     void DrawConvertOverlay(const LayoutMetrics& layout);
+    void CloseOverflowMenu() noexcept;
+    [[nodiscard]] const std::vector<OverflowMenuItem>& ActiveOverflowItems(const LayoutMetrics& layout) const noexcept;
+    [[nodiscard]] D2D1_RECT_F ComputeOverflowMenuRect(const LayoutMetrics& layout) const noexcept;
+    [[nodiscard]] std::vector<OverflowHitZone> BuildOverflowHitZones(const D2D1_RECT_F& menuRect, const std::vector<OverflowMenuItem>& items) const;
+    [[nodiscard]] ButtonId HitTestOverflowMenu(float dipX, float dipY, const LayoutMetrics& layout, bool& outInsideMenu) const;
+    void DrawOverflowMenu(const LayoutMetrics& layout);
 
     // Async load coordination
     void CancelActiveLoad();
