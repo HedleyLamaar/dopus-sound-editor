@@ -4407,12 +4407,11 @@ void WaveformWindow::StartConvertAsync() {
             uint64_t mt = 0, sz = 0;
             ableton_core::MetadataCacheDb db;
             if (db.Open() && ableton_core::QueryFileFingerprint(sourcePathSnap, mt, sz)) {
-                ableton_core::AudioAnalysisMetrics cached{};
-                if (db.TryGetAudio(sourcePathSnap, mt, sz, cached) &&
-                    (cached.bpm > 0.0 || !cached.musicalKey.empty())) {
-                    tags.bpm = cached.bpm;
-                    tags.musicalKey = cached.musicalKey;
-                    tags.camelotKey = cached.camelotKey;
+                if (const auto cached = db.LookupAudio(sourcePathSnap, mt, sz);
+                    cached.has_value() && (cached->bpm > 0.0 || !cached->musicalKey.empty())) {
+                    tags.bpm = cached->bpm;
+                    tags.musicalKey = cached->musicalKey;
+                    tags.camelotKey = cached->camelotKey;
                     hasTags = true;
                 }
             }

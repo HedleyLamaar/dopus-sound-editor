@@ -174,11 +174,7 @@ int BuildSndFileFormat(const ConvertOptions& options) noexcept {
         case ConvertFormat::Flac:
             return SF_FORMAT_FLAC | PcmSubformat(options.bitDepth, false);
         case ConvertFormat::Mp3:
-#if defined(SF_FORMAT_MPEG) && defined(SF_FORMAT_MPEG_LAYER_III)
             return SF_FORMAT_MPEG | SF_FORMAT_MPEG_LAYER_III;
-#else
-            return 0;
-#endif
         case ConvertFormat::Ogg:
             return SF_FORMAT_OGG | SF_FORMAT_VORBIS;
     }
@@ -354,32 +350,21 @@ void ApplyFormatCompressionCommands(SNDFILE* sf, const ConvertOptions& options) 
     }
 
     if (options.format == ConvertFormat::Flac) {
-#ifdef SFC_SET_COMPRESSION_LEVEL
         const int lvl = std::clamp(options.flacCompressionLevel, 0, 8);
         double norm = static_cast<double>(lvl) / 8.0; // 0.0 = fastest/level 0, 1.0 = smallest/level 8
         ::sf_command(sf, SFC_SET_COMPRESSION_LEVEL, &norm, sizeof(norm));
-#endif
     } else if (options.format == ConvertFormat::Ogg) {
         double q = std::clamp(static_cast<double>(options.oggQuality), 0.1, 1.0); // 0.0 lowest, 1.0 highest
-#ifdef SFC_SET_VBR_ENCODING_QUALITY
         if (::sf_command(sf, SFC_SET_VBR_ENCODING_QUALITY, &q, sizeof(q)) != SF_TRUE) {
-#ifdef SFC_SET_COMPRESSION_LEVEL
             double invQ = 1.0 - q;
             ::sf_command(sf, SFC_SET_COMPRESSION_LEVEL, &invQ, sizeof(invQ));
-#endif
         }
-#elif defined(SFC_SET_COMPRESSION_LEVEL)
-        double invQ = 1.0 - q;
-        ::sf_command(sf, SFC_SET_COMPRESSION_LEVEL, &invQ, sizeof(invQ));
-#endif
     } else if (options.format == ConvertFormat::Mp3) {
-#if defined(SFC_SET_BITRATE_MODE) && defined(SF_BITRATE_MODE_CONSTANT) && defined(SF_BITRATE_MODE_VARIABLE)
         int mode = (options.mp3BitrateMode == Mp3BitrateMode::Cbr)
             ? SF_BITRATE_MODE_CONSTANT
             : SF_BITRATE_MODE_VARIABLE;
         ::sf_command(sf, SFC_SET_BITRATE_MODE, &mode, sizeof(mode));
-#endif
-#ifdef SFC_SET_COMPRESSION_LEVEL
+
         double comp = 0.0;
         if (options.mp3BitrateMode == Mp3BitrateMode::Cbr) {
             // libsndfile maps 0.0 -> max bitrate (320 kbps), 1.0 -> min bitrate (32 kbps)
@@ -391,7 +376,6 @@ void ApplyFormatCompressionCommands(SNDFILE* sf, const ConvertOptions& options) 
             comp = static_cast<double>(v) / 9.0;
         }
         ::sf_command(sf, SFC_SET_COMPRESSION_LEVEL, &comp, sizeof(comp));
-#endif
     }
 }
 
