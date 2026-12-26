@@ -1,3 +1,5 @@
+<img width="731" height="1018" alt="image" src="https://github.com/user-attachments/assets/3ccca55e-d361-4034-a1a6-11b06fa35068" />
+
 # DOpus Sound Editor for Ableton v1.0.0 (Windows x64)
 
 Production-grade **Viewer Plugin DLL**, **companion CLI helper**, and **JScript Add-in** for **Directory Opus 13** (**Windows 10 / Windows 11 x64 only**) tailored to **Ableton Live 12**.
