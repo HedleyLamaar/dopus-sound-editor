@@ -1465,7 +1465,9 @@ void WaveformWindow::ExecuteSettingsItem(SettingsHitId item) {
 }
 
 void WaveformWindow::ResetTooltipTimer(ButtonId hovered) {
-    if (!settings_.showTooltips || settingsOpen_ || convertOpen_ || hovered == ButtonId::None || hovered == ButtonId::InfoBadge) {
+    if (!settings_.showTooltips || settingsOpen_ || convertOpen_ ||
+        openOverflowMenu_ != OverflowMenuKind::None ||
+        hovered == ButtonId::None || hovered == ButtonId::InfoBadge) {
         HideTooltip();
         return;
     }
@@ -1487,8 +1489,36 @@ void WaveformWindow::HideTooltip() noexcept {
 }
 
 void WaveformWindow::ExecuteButtonAction(ButtonId id, bool shiftHeld, bool rightClick) {
+    if (id == ButtonId::Row1Overflow) {
+        settingsOpen_ = false;
+        openOverflowMenu_ = (openOverflowMenu_ == OverflowMenuKind::Row1)
+            ? OverflowMenuKind::None
+            : OverflowMenuKind::Row1;
+        hoveredOverflowItem_ = ButtonId::None;
+        HideTooltip();
+        if (hwnd_ != nullptr) {
+            ::InvalidateRect(hwnd_, nullptr, FALSE);
+        }
+        return;
+    }
+
+    if (id == ButtonId::Row2Overflow) {
+        settingsOpen_ = false;
+        openOverflowMenu_ = (openOverflowMenu_ == OverflowMenuKind::Row2)
+            ? OverflowMenuKind::None
+            : OverflowMenuKind::Row2;
+        hoveredOverflowItem_ = ButtonId::None;
+        HideTooltip();
+        if (hwnd_ != nullptr) {
+            ::InvalidateRect(hwnd_, nullptr, FALSE);
+        }
+        return;
+    }
+
     if (id == ButtonId::Settings) {
         convertOpen_ = false;
+        openOverflowMenu_ = OverflowMenuKind::None;
+        hoveredOverflowItem_ = ButtonId::None;
         settingsOpen_ = !settingsOpen_;
         hoveredSettingsItem_ = SettingsHitId::None;
         HideTooltip();
@@ -1748,7 +1778,8 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             if (wParam == kTooltipTimerId) {
                 ::KillTimer(hwnd_, kTooltipTimerId);
-                if (settings_.showTooltips && !settingsOpen_ && !convertOpen_ && tooltipButton_ != ButtonId::None) {
+                if (settings_.showTooltips && !settingsOpen_ && !convertOpen_ &&
+                    openOverflowMenu_ == OverflowMenuKind::None && tooltipButton_ != ButtonId::None) {
                     tooltipVisible_ = true;
                     ::InvalidateRect(hwnd_, nullptr, FALSE);
                 }
@@ -1762,6 +1793,7 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             hoveredAlsBtn_ = ButtonId::None;
             hoveredSettingsItem_ = SettingsHitId::None;
             hoveredConvertItem_ = ConvertHitId::None;
+            hoveredOverflowItem_ = ButtonId::None;
             hoveredMarkerIdx_ = -1;
             HideTooltip();
             ::InvalidateRect(hwnd_, nullptr, FALSE);
@@ -1840,6 +1872,52 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 ::InvalidateRect(hwnd_, nullptr, FALSE);
                 if (PointInRect(x, y, popRect)) {
                     return 0;
+                }
+            }
+
+            if (openOverflowMenu_ != OverflowMenuKind::None) {
+                const auto& ovItems = ActiveOverflowItems(layout);
+                if (ovItems.empty()) {
+                    CloseOverflowMenu();
+                } else {
+                    bool insideMenu = false;
+                    const ButtonId ovHit = HitTestOverflowMenu(x, y, layout, insideMenu);
+                    if (ovHit != ButtonId::None) {
+                        if (ovHit == ButtonId::DragToLive) {
+                            CloseOverflowMenu();
+                            if (loadState_ == LoadState::Ready) {
+                                pointerMode_ = PointerMode::PendingDragToLive;
+                                dragAnchorPx_ = POINT{pxX, pxY};
+                                ::SetCapture(hwnd_);
+                            }
+                            return 0;
+                        }
+                        const bool keepOpen = (openOverflowMenu_ == OverflowMenuKind::Row1) &&
+                            (ovHit == ButtonId::Loop || ovHit == ButtonId::Snap ||
+                             ovHit == ButtonId::SpecToggle || ovHit == ButtonId::PitchBadge ||
+                             ovHit == ButtonId::LoudnessMatch);
+                        if (!keepOpen) {
+                            CloseOverflowMenu();
+                        }
+                        ExecuteButtonAction(ovHit, shiftHeld, false);
+                        ::InvalidateRect(hwnd_, nullptr, FALSE);
+                        return 0;
+                    }
+                    if (insideMenu) {
+                        return 0;
+                    }
+                    const ButtonId outsideBtn = HitTestButton(x, y, layout);
+                    const bool clickedSelfTrigger =
+                        (openOverflowMenu_ == OverflowMenuKind::Row1 && outsideBtn == ButtonId::Row1Overflow) ||
+                        (openOverflowMenu_ == OverflowMenuKind::Row2 && outsideBtn == ButtonId::Row2Overflow);
+                    CloseOverflowMenu();
+                    if (clickedSelfTrigger) {
+                        return 0;
+                    }
+                    // Fall through if user clicked another toolbar button so it triggers in 1 click.
+                    if (outsideBtn == ButtonId::None) {
+                        return 0;
+                    }
                 }
             }
 
@@ -1979,6 +2057,23 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             const float x = PxToDip(GET_X_LPARAM(lParam));
             const float y = PxToDip(GET_Y_LPARAM(lParam));
             const LayoutMetrics layout = ComputeLayout();
+            if (openOverflowMenu_ != OverflowMenuKind::None) {
+                bool insideMenu = false;
+                const ButtonId ovHit = HitTestOverflowMenu(x, y, layout, insideMenu);
+                if (ovHit == ButtonId::PitchBadge) {
+                    ExecuteButtonAction(ButtonId::PitchBadge, (wParam & MK_SHIFT) != 0, true);
+                    ::InvalidateRect(hwnd_, nullptr, FALSE);
+                    return 0;
+                }
+                if (ovHit == ButtonId::DspNormalize) {
+                    CloseOverflowMenu();
+                    ExecuteButtonAction(ButtonId::DspNormalize, true, true);
+                    return 0;
+                }
+                if (insideMenu) {
+                    return 0;
+                }
+            }
             const ButtonId rBtn = HitTestButton(x, y, layout);
             // Right-click NORM button normalizes to -3.0 dBFS as a quick shortcut.
             if (rBtn == ButtonId::DspNormalize) {
@@ -2114,6 +2209,23 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 return 0;
             }
 
+            if (openOverflowMenu_ != OverflowMenuKind::None) {
+                if (ActiveOverflowItems(layout).empty()) {
+                    CloseOverflowMenu();
+                } else {
+                    bool insideMenu = false;
+                    const ButtonId hit = HitTestOverflowMenu(x, y, layout, insideMenu);
+                    if (hit != hoveredOverflowItem_) {
+                        hoveredOverflowItem_ = hit;
+                        ::InvalidateRect(hwnd_, nullptr, FALSE);
+                    }
+                    if (insideMenu) {
+                        ::SetCursor(::LoadCursorW(nullptr, hit != ButtonId::None ? IDC_HAND : IDC_ARROW));
+                        return 0;
+                    }
+                }
+            }
+
             if (pointerMode_ == PointerMode::PendingDragToLive) {
                 HideTooltip();
                 const int dx = std::abs(pxX - dragAnchorPx_.x);
@@ -2223,7 +2335,14 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             const float dipY = PxToDip(pt.y);
             const LayoutMetrics layout = ComputeLayout();
 
-            // Mouse wheel while hovering PitchBadge adjusts varispeed pitch ±1 semitone.
+            // Mouse wheel while hovering PitchBadge (toolbar or overflow menu) adjusts varispeed pitch ±1 semitone.
+            if (openOverflowMenu_ == OverflowMenuKind::Row1) {
+                bool insideMenu = false;
+                if (HitTestOverflowMenu(dipX, dipY, layout, insideMenu) == ButtonId::PitchBadge) {
+                    ExecuteButtonAction(ButtonId::PitchBadge, false, delta < 0);
+                    return 0;
+                }
+            }
             if (HitTestButton(dipX, dipY, layout) == ButtonId::PitchBadge) {
                 ExecuteButtonAction(ButtonId::PitchBadge, false, delta < 0);
                 return 0;
@@ -2326,7 +2445,9 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                     }
                     return 0;
                 case VK_ESCAPE:
-                    if (settingsOpen_) {
+                    if (openOverflowMenu_ != OverflowMenuKind::None) {
+                        CloseOverflowMenu();
+                    } else if (settingsOpen_) {
                         settingsOpen_ = false;
                         hoveredSettingsItem_ = SettingsHitId::None;
                     } else {
@@ -2614,52 +2735,13 @@ WaveformWindow::LayoutMetrics WaveformWindow::ComputeLayout() const {
     const bool hasSel = ready && HasSelection();
     const bool hasMarkers = ready && !audioBuffer_->markers.empty();
 
-    // Row 1: Transport, Spec, Pitch, Match, Drag-to-Ableton & Settings
-    float x = kPad;
+    // Row 1: Responsive Settings button on right (full "SETTINGS" label when wide, gear icon when narrow)
     const float r1Top = 5.0f;
     const float r1Bot = row1H - 5.0f;
-
-    auto addRow1Btn = [&](ButtonId id, float width, std::wstring label, bool active, bool enabled, bool isDragPill = false, bool isAlert = false) {
-        m.buttons.push_back(ToolbarButton{
-            id,
-            D2D1::RectF(x, r1Top, x + width, r1Bot),
-            std::move(label),
-            active,
-            enabled,
-            isDragPill,
-            false,
-            isAlert
-        });
-        x += width + 5.0f;
-    };
-
-    addRow1Btn(ButtonId::Play, 52.0f, player_.IsPlaying() ? L"PAUSE" : L"PLAY", player_.IsPlaying(), ready);
-    addRow1Btn(ButtonId::Loop, 44.0f, L"LOOP", player_.IsLoopEnabled(), ready);
-    addRow1Btn(ButtonId::Snap, 44.0f, L"SNAP", snapToZeroCrossing_, ready);
-
-    const std::wstring specLabel = (settings_.specDisplayMode == 1)
-        ? L"SPEC+"
-        : (settings_.specDisplayMode == 2 ? L"SPEC" : L"WAVE");
-    if (w >= 460.0f) {
-        addRow1Btn(ButtonId::SpecToggle, 48.0f, specLabel, settings_.specDisplayMode != 0, ready);
-    }
-
-    const int pitchInt = static_cast<int>(std::lround(player_.GetPitchSemitones()));
-    const std::wstring pitchLabel = (pitchInt == 0) ? L"0st" : std::format(L"{:+}st", pitchInt);
-    if (w >= 540.0f) {
-        addRow1Btn(ButtonId::PitchBadge, 42.0f, pitchLabel, pitchInt != 0, ready);
-    }
-    if (w >= 610.0f) {
-        addRow1Btn(ButtonId::LoudnessMatch, 50.0f, L"MATCH", settings_.loudnessMatchEnabled, ready);
-    }
-
-    addRow1Btn(ButtonId::DragToLive, 86.0f, L"DRAG -> LIVE", false, ready, true);
-
-    // Responsive Settings button: full "SETTINGS" label when wide, crisp gear icon when narrow
     const bool wideSettings = (w >= 640.0f);
     const float settingsW = wideSettings ? 68.0f : 28.0f;
     float rightEdge = w - kPad;
-    const float settingsLeft = std::max(x + 6.0f, rightEdge - settingsW);
+    const float settingsLeft = std::max(kPad, rightEdge - settingsW);
     m.buttons.push_back(ToolbarButton{
         ButtonId::Settings,
         D2D1::RectF(settingsLeft, r1Top, settingsLeft + settingsW, r1Bot),
@@ -2673,7 +2755,7 @@ WaveformWindow::LayoutMetrics WaveformWindow::ComputeLayout() const {
     rightEdge = settingsLeft - 5.0f;
 
     const bool clipActive = ready && (loudnessStats_.clipped || player_.HasOutputClipped());
-    if (clipActive && rightEdge - 40.0f >= x + 6.0f) {
+    if (clipActive && rightEdge - 38.0f >= kPad + 56.0f) {
         m.buttons.push_back(ToolbarButton{
             ButtonId::ClipBadge,
             D2D1::RectF(rightEdge - 38.0f, r1Top, rightEdge, r1Bot),
@@ -2687,53 +2769,213 @@ WaveformWindow::LayoutMetrics WaveformWindow::ComputeLayout() const {
         rightEdge -= 43.0f;
     }
 
-    const float textMaxRight = std::max(x + 6.0f, rightEdge - 4.0f);
-    m.timeTextRect = D2D1::RectF(x + 6.0f, 0.0f, textMaxRight, row1H);
+    // Build full ordered Row 1 candidate list (priority order: high-use controls stay visible longest)
+    struct R1Candidate {
+        ButtonId id;
+        float width;
+        std::wstring label;
+        std::wstring menuLabel;
+        std::wstring shortcut;
+        bool active;
+        bool enabled;
+        bool isDragPill;
+    };
 
-    // Row 2: Quick DSP Toolbar + Markers (+M / -M / SLICES) + Undo / Save / Convert
-    float dx = kPad;
-    const float r2Top = row1H + 4.0f;
-    const float r2Bot = row1H + row2H - 4.0f;
+    const std::wstring specLabel = (settings_.specDisplayMode == 1)
+        ? L"SPEC+"
+        : (settings_.specDisplayMode == 2 ? L"SPEC" : L"WAVE");
+    const int pitchInt = static_cast<int>(std::lround(player_.GetPitchSemitones()));
+    const std::wstring pitchLabel = (pitchInt == 0) ? L"0st" : std::format(L"{:+}st", pitchInt);
 
-    auto addDspBtn = [&](ButtonId id, float width, std::wstring label, bool enabled, bool accent = false) {
-        if (dx + width > w - kPad) {
-            return;
+    std::vector<R1Candidate> r1Items;
+    r1Items.reserve(7);
+    r1Items.push_back({ButtonId::Play, 52.0f, player_.IsPlaying() ? L"PAUSE" : L"PLAY",
+                       player_.IsPlaying() ? L"Pause" : L"Play", L"Space", player_.IsPlaying(), ready, false});
+    r1Items.push_back({ButtonId::Loop, 44.0f, L"LOOP", L"Loop", L"L", player_.IsLoopEnabled(), ready, false});
+    r1Items.push_back({ButtonId::Snap, 44.0f, L"SNAP", L"Zero-Cross Snap", L"Z", snapToZeroCrossing_, ready, false});
+    r1Items.push_back({ButtonId::DragToLive, 86.0f, L"DRAG -> LIVE", L"Drag -> Ableton Live 12", L"", false, ready, true});
+    r1Items.push_back({ButtonId::SpecToggle, 48.0f, specLabel, std::wstring(L"View: ") + specLabel, L"", settings_.specDisplayMode != 0, ready, false});
+    r1Items.push_back({ButtonId::PitchBadge, 42.0f, pitchLabel, std::format(L"Pitch: {}  (L+/R-)", pitchLabel), L"", pitchInt != 0, ready, false});
+    r1Items.push_back({ButtonId::LoudnessMatch, 50.0f, L"MATCH", L"Loudness Match (-14 LUFS)", L"", settings_.loudnessMatchEnabled, ready, false});
+
+    constexpr float kR1Gap = 5.0f;
+    float totalR1W = 0.0f;
+    for (size_t i = 0; i < r1Items.size(); ++i) {
+        totalR1W += r1Items[i].width + (i > 0 ? kR1Gap : 0.0f);
+    }
+
+    const float r1AvailW = std::max(0.0f, rightEdge - kPad);
+    const bool r1NeedsOverflow = (totalR1W > r1AvailW);
+    constexpr float kR1OverflowW = 26.0f;
+    const float r1LimitX = r1NeedsOverflow ? (rightEdge - kR1OverflowW - kR1Gap) : rightEdge;
+
+    float x = kPad;
+    bool r1Overflowed = false;
+    bool r1OverflowHasActive = false;
+    for (auto& item : r1Items) {
+        if (!r1Overflowed && (x + item.width <= r1LimitX + 0.5f)) {
+            m.buttons.push_back(ToolbarButton{
+                item.id,
+                D2D1::RectF(x, r1Top, x + item.width, r1Bot),
+                std::move(item.label),
+                item.active,
+                item.enabled,
+                item.isDragPill,
+                false,
+                false
+            });
+            x += item.width + kR1Gap;
+        } else {
+            r1Overflowed = true;
+            if (item.active && item.id != ButtonId::Play) {
+                r1OverflowHasActive = true;
+            }
+            m.row1Overflow.push_back(OverflowMenuItem{
+                item.id,
+                std::move(item.menuLabel),
+                std::move(item.shortcut),
+                item.active,
+                item.enabled,
+                item.isDragPill,
+                false,
+                false
+            });
         }
+    }
+
+    float timeRightEdge = rightEdge - 4.0f;
+    if (!m.row1Overflow.empty()) {
+        const float ovLeft = std::max(kPad, rightEdge - kR1OverflowW);
+        m.row1OverflowBtnRect = D2D1::RectF(ovLeft, r1Top, ovLeft + kR1OverflowW, r1Bot);
         m.buttons.push_back(ToolbarButton{
-            id,
-            D2D1::RectF(dx, r2Top, dx + width, r2Bot),
-            std::move(label),
+            ButtonId::Row1Overflow,
+            m.row1OverflowBtnRect,
+            L"▾",
+            openOverflowMenu_ == OverflowMenuKind::Row1,
+            true,
             false,
-            enabled,
-            false,
-            accent,
+            r1OverflowHasActive && openOverflowMenu_ != OverflowMenuKind::Row1,
             false
         });
-        dx += width + 4.0f;
-    };
+        timeRightEdge = ovLeft - 6.0f;
+    }
+
+    if (timeRightEdge - (x + 6.0f) >= 68.0f) {
+        m.timeTextRect = D2D1::RectF(x + 6.0f, 0.0f, timeRightEdge, row1H);
+    }
+
+    // Row 2: Quick DSP Toolbar + Markers (+M / -M / SLICES) + Undo / Save / Convert
+    const float r2Top = row1H + 4.0f;
+    const float r2Bot = row1H + row2H - 4.0f;
 
     const bool hasSelectedMarker = ready &&
         selectedMarkerIdx_ >= 0 &&
         selectedMarkerIdx_ < static_cast<int>(audioBuffer_->markers.size());
 
-    addDspBtn(ButtonId::DspTrim, 42.0f, L"TRIM", hasSel);
-    addDspBtn(ButtonId::DspStrip, 46.0f, L"STRIP", ready);
-    addDspBtn(ButtonId::DspNormalize, 46.0f, L"NORM", ready);
-    addDspBtn(ButtonId::DspDcOffset, 30.0f, L"DC", ready);
-    addDspBtn(ButtonId::DspSplitLR, 60.0f, L"SPLIT L/R", stereo);
-    addDspBtn(ButtonId::DspMono, 44.0f, L"MONO", stereo);
-    addDspBtn(ButtonId::DspReverse, 36.0f, L"REV", ready);
-    addDspBtn(ButtonId::DspMicroFade, 42.0f, L"FADE", ready);
-    dx += 4.0f;
-    addDspBtn(ButtonId::MarkerAdd, 30.0f, L"+M", ready);
-    addDspBtn(ButtonId::MarkerDel, 30.0f, L"-M", hasSelectedMarker);
-    addDspBtn(ButtonId::MarkerSplit, 48.0f, L"SLICES", hasMarkers);
-    dx += 6.0f;
-    addDspBtn(ButtonId::Undo, 44.0f, L"UNDO", ready && !undoStack_.empty());
-    addDspBtn(ButtonId::Save, 44.0f, L"SAVE", ready && hasUnsavedEdits_, hasUnsavedEdits_);
-    addDspBtn(ButtonId::Convert, 56.0f, L"CONVERT", ready);
+    struct R2Candidate {
+        ButtonId id;
+        float width;
+        std::wstring label;
+        std::wstring menuLabel;
+        std::wstring shortcut;
+        bool enabled;
+        bool accent;
+        float extraGapBefore;
+        bool groupStart;
+    };
 
-    m.toastTextRect = D2D1::RectF(std::min(dx + 6.0f, w - kPad), row1H, w - kPad, row1H + row2H);
+    std::vector<R2Candidate> r2Items;
+    r2Items.reserve(14);
+    // Group 1: Quick DSP
+    r2Items.push_back({ButtonId::DspTrim,      42.0f, L"TRIM",      L"Trim to Selection",         L"",           hasSel,                     false, 0.0f, false});
+    r2Items.push_back({ButtonId::DspStrip,     46.0f, L"STRIP",     L"Strip Silence",             L"",           ready,                      false, 0.0f, false});
+    r2Items.push_back({ButtonId::DspNormalize, 46.0f, L"NORM",      L"Normalize Peak",            L"",           ready,                      false, 0.0f, false});
+    r2Items.push_back({ButtonId::DspDcOffset,  30.0f, L"DC",        L"Remove DC Offset",          L"",           ready,                      false, 0.0f, false});
+    r2Items.push_back({ButtonId::DspSplitLR,   60.0f, L"SPLIT L/R", L"Split Stereo (L / R WAV)",  L"",           stereo,                     false, 0.0f, false});
+    r2Items.push_back({ButtonId::DspMono,      44.0f, L"MONO",      L"Sum to Mono",               L"",           stereo,                     false, 0.0f, false});
+    r2Items.push_back({ButtonId::DspReverse,   36.0f, L"REV",       L"Reverse",                   L"",           ready,                      false, 0.0f, false});
+    r2Items.push_back({ButtonId::DspMicroFade, 42.0f, L"FADE",      L"Apply Micro-Fades",         L"",           ready,                      false, 0.0f, false});
+    // Group 2: Markers
+    r2Items.push_back({ButtonId::MarkerAdd,    30.0f, L"+M",        L"Add Marker at Playhead",    L"M",          ready,                      false, 4.0f, true});
+    r2Items.push_back({ButtonId::MarkerDel,    30.0f, L"-M",        L"Delete Selected Marker",    L"Del",        hasSelectedMarker,          false, 0.0f, false});
+    r2Items.push_back({ButtonId::MarkerSplit,  48.0f, L"SLICES",    L"Export Marker Slices",      L"Ctrl+Shf+M", hasMarkers,                 false, 0.0f, false});
+    // Group 3: File / Edit
+    r2Items.push_back({ButtonId::Undo,         44.0f, L"UNDO",      L"Undo",                      L"Ctrl+Z",     ready && !undoStack_.empty(), false, 6.0f, true});
+    r2Items.push_back({ButtonId::Save,         44.0f, L"SAVE",      hasUnsavedEdits_ ? L"Save WAV *" : L"Save WAV", L"Ctrl+S", ready && hasUnsavedEdits_, hasUnsavedEdits_, 0.0f, false});
+    r2Items.push_back({ButtonId::Convert,      56.0f, L"CONVERT",   L"Convert / Export...",       L"Ctrl+Shf+C", ready,                      false, 0.0f, false});
+
+    constexpr float kR2Gap = 4.0f;
+    float totalR2W = 0.0f;
+    for (size_t i = 0; i < r2Items.size(); ++i) {
+        if (i > 0) {
+            totalR2W += kR2Gap + r2Items[i].extraGapBefore;
+        }
+        totalR2W += r2Items[i].width;
+    }
+
+    const float r2AvailW = std::max(0.0f, w - kPad * 2.0f);
+    const bool r2NeedsOverflow = (totalR2W > r2AvailW);
+    const float kR2OverflowW = (w >= 170.0f) ? 56.0f : 26.0f;
+    const float r2OverflowLeft = w - kPad - kR2OverflowW;
+    const float r2LimitX = r2NeedsOverflow ? (r2OverflowLeft - 4.0f) : (w - kPad);
+
+    float dx = kPad;
+    bool r2Overflowed = false;
+    bool r2OverflowHasUnsavedSave = false;
+    for (size_t i = 0; i < r2Items.size(); ++i) {
+        auto& item = r2Items[i];
+        const float preGap = (i > 0 && !r2Overflowed) ? item.extraGapBefore : 0.0f;
+        if (!r2Overflowed && (dx + preGap + item.width <= r2LimitX + 0.5f)) {
+            dx += preGap;
+            m.buttons.push_back(ToolbarButton{
+                item.id,
+                D2D1::RectF(dx, r2Top, dx + item.width, r2Bot),
+                std::move(item.label),
+                false,
+                item.enabled,
+                false,
+                item.accent,
+                false
+            });
+            dx += item.width + kR2Gap;
+        } else {
+            r2Overflowed = true;
+            if (item.id == ButtonId::Save && item.accent) {
+                r2OverflowHasUnsavedSave = true;
+            }
+            const bool sepBefore = !m.row2Overflow.empty() && item.groupStart;
+            m.row2Overflow.push_back(OverflowMenuItem{
+                item.id,
+                std::move(item.menuLabel),
+                std::move(item.shortcut),
+                false,
+                item.enabled,
+                false,
+                item.accent,
+                sepBefore
+            });
+        }
+    }
+
+    float toastRightEdge = w - kPad;
+    if (!m.row2Overflow.empty()) {
+        m.row2OverflowBtnRect = D2D1::RectF(std::max(kPad, r2OverflowLeft), r2Top, w - kPad, r2Bot);
+        m.buttons.push_back(ToolbarButton{
+            ButtonId::Row2Overflow,
+            m.row2OverflowBtnRect,
+            (w >= 170.0f) ? L"MORE ▾" : L"▾",
+            openOverflowMenu_ == OverflowMenuKind::Row2,
+            true,
+            false,
+            r2OverflowHasUnsavedSave && openOverflowMenu_ != OverflowMenuKind::Row2,
+            false
+        });
+        toastRightEdge = std::max(kPad, r2OverflowLeft - 6.0f);
+    }
+
+    if (toastRightEdge > dx + 6.0f) {
+        m.toastTextRect = D2D1::RectF(dx + 6.0f, row1H, toastRightEdge, row1H + row2H);
+    }
 
     // Bottom footer bar (always right-aligned info summary + expandable arrow pill)
     const float footerTop = std::max(row1H + row2H + kPad + kRulerH + 16.0f, h - kBottomFooterHeightDip);
@@ -2997,6 +3239,8 @@ void WaveformWindow::Render() {
         DrawConvertOverlay(layout);
     } else if (settingsOpen_) {
         DrawSettingsPopover(layout);
+    } else if (openOverflowMenu_ != OverflowMenuKind::None) {
+        DrawOverflowMenu(layout);
     } else if (tooltipVisible_ && settings_.showTooltips) {
         DrawTooltipOverlay(layout);
     }
@@ -3109,7 +3353,8 @@ void WaveformWindow::DrawToolbarBars(const LayoutMetrics& layout) {
         DrawButton(btn);
     }
 
-    if (loadState_ == LoadState::Ready && audioBuffer_) {
+    if (loadState_ == LoadState::Ready && audioBuffer_ &&
+        (layout.timeTextRect.right - layout.timeTextRect.left >= 60.0f)) {
         const double sr = static_cast<double>(audioBuffer_->sampleRate);
         std::wstring timeStr;
         if (HasSelection()) {
@@ -4201,6 +4446,8 @@ void WaveformWindow::OpenConvertDialog() {
 
     settingsOpen_ = false;
     hoveredSettingsItem_ = SettingsHitId::None;
+    openOverflowMenu_ = OverflowMenuKind::None;
+    hoveredOverflowItem_ = ButtonId::None;
     HideTooltip();
 
     if (!convertBusy_) {
@@ -5092,6 +5339,216 @@ void WaveformWindow::DrawConvertOverlay(const LayoutMetrics& layout) {
     drawPill(ConvertHitId::CancelConvert, convertBusy_ ? L"Abort" : L"Cancel", false);
     drawPill(ConvertHitId::StartConvert, convertBusy_ ? L"Working..." : L"Convert", false, !convertBusy_);
 
+    leftBodyFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+}
+
+void WaveformWindow::CloseOverflowMenu() noexcept {
+    openOverflowMenu_ = OverflowMenuKind::None;
+    hoveredOverflowItem_ = ButtonId::None;
+    if (hwnd_ != nullptr && ::IsWindow(hwnd_)) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+const std::vector<WaveformWindow::OverflowMenuItem>& WaveformWindow::ActiveOverflowItems(
+    const LayoutMetrics& layout) const noexcept {
+    static const std::vector<OverflowMenuItem> kEmpty;
+    if (openOverflowMenu_ == OverflowMenuKind::Row1) {
+        return layout.row1Overflow;
+    }
+    if (openOverflowMenu_ == OverflowMenuKind::Row2) {
+        return layout.row2Overflow;
+    }
+    return kEmpty;
+}
+
+D2D1_RECT_F WaveformWindow::ComputeOverflowMenuRect(const LayoutMetrics& layout) const noexcept {
+    const auto& items = ActiveOverflowItems(layout);
+    if (items.empty()) {
+        return D2D1::RectF(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+
+    constexpr float kPadY = 5.0f;
+    constexpr float kRowH = 24.0f;
+    constexpr float kSepH = 7.0f;
+
+    float contentH = kPadY * 2.0f;
+    size_t maxChars = 14;
+    bool anyShortcut = false;
+    for (const auto& item : items) {
+        if (item.separatorBefore) {
+            contentH += kSepH;
+        }
+        contentH += kRowH;
+        size_t len = item.label.size();
+        if (settings_.showShortcutHints && !item.shortcut.empty()) {
+            anyShortcut = true;
+            len += item.shortcut.size() + 3;
+        }
+        maxChars = std::max(maxChars, len);
+    }
+
+    const float estW = static_cast<float>(maxChars) * 6.4f + (anyShortcut ? 44.0f : 38.0f);
+    const float maxAllowedW = std::max(150.0f, layout.clientRect.right - 12.0f);
+    const float menuW = std::min(maxAllowedW, std::clamp(estW, 178.0f, 276.0f));
+
+    const D2D1_RECT_F anchor = (openOverflowMenu_ == OverflowMenuKind::Row1)
+        ? layout.row1OverflowBtnRect
+        : layout.row2OverflowBtnRect;
+
+    const float right = std::min(layout.clientRect.right - 6.0f, std::max(anchor.right, 6.0f + menuW));
+    const float left = std::max(6.0f, right - menuW);
+    const float top = anchor.bottom + 3.0f;
+    const float maxBottom = std::max(top + 28.0f, layout.clientRect.bottom - 6.0f);
+    return D2D1::RectF(left, top, right, std::min(top + contentH, maxBottom));
+}
+
+std::vector<WaveformWindow::OverflowHitZone> WaveformWindow::BuildOverflowHitZones(
+    const D2D1_RECT_F& menuRect,
+    const std::vector<OverflowMenuItem>& items) const {
+    std::vector<OverflowHitZone> zones;
+    zones.reserve(items.size());
+
+    constexpr float kPadX = 5.0f;
+    constexpr float kPadY = 5.0f;
+    constexpr float kRowH = 24.0f;
+    constexpr float kSepH = 7.0f;
+
+    float y = menuRect.top + kPadY;
+    for (const auto& item : items) {
+        if (item.separatorBefore) {
+            y += kSepH;
+        }
+        zones.push_back({
+            item.id,
+            D2D1::RectF(menuRect.left + kPadX, y, menuRect.right - kPadX, y + kRowH),
+            item.enabled
+        });
+        y += kRowH;
+    }
+    return zones;
+}
+
+WaveformWindow::ButtonId WaveformWindow::HitTestOverflowMenu(
+    float dipX,
+    float dipY,
+    const LayoutMetrics& layout,
+    bool& outInsideMenu) const {
+    outInsideMenu = false;
+    const auto& items = ActiveOverflowItems(layout);
+    if (items.empty()) {
+        return ButtonId::None;
+    }
+    const D2D1_RECT_F menuRect = ComputeOverflowMenuRect(layout);
+    if (!PointInRect(dipX, dipY, menuRect)) {
+        return ButtonId::None;
+    }
+    outInsideMenu = true;
+    const auto zones = BuildOverflowHitZones(menuRect, items);
+    for (const auto& z : zones) {
+        if (z.enabled && PointInRect(dipX, dipY, z.rect)) {
+            return z.id;
+        }
+    }
+    return ButtonId::None;
+}
+
+void WaveformWindow::DrawOverflowMenu(const LayoutMetrics& layout) {
+    const auto& items = ActiveOverflowItems(layout);
+    if (items.empty()) {
+        return;
+    }
+
+    const D2D1_RECT_F menuRect = ComputeOverflowMenuRect(layout);
+    const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(menuRect, 6.0f, 6.0f);
+
+    D2D1_COLOR_F bg = theme_.toolbarBg;
+    bg.a = 0.98f;
+    brush_->SetColor(bg);
+    renderTarget_->FillRoundedRectangle(rr, brush_.Get());
+    brush_->SetColor(theme_.accent);
+    renderTarget_->DrawRoundedRectangle(rr, brush_.Get(), 1.15f);
+
+    const auto zones = BuildOverflowHitZones(menuRect, items);
+    renderTarget_->PushAxisAlignedClip(menuRect, D2D1_ANTIALIAS_MODE_ALIASED);
+
+    leftBodyFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    leftBodyFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+
+    for (size_t i = 0; i < items.size() && i < zones.size(); ++i) {
+        const auto& item = items[i];
+        const auto& z = zones[i];
+
+        if (item.separatorBefore) {
+            const float sepY = z.rect.top - 3.5f;
+            brush_->SetColor(theme_.border);
+            renderTarget_->DrawLine(
+                D2D1::Point2F(menuRect.left + 8.0f, sepY),
+                D2D1::Point2F(menuRect.right - 8.0f, sepY),
+                brush_.Get(),
+                1.0f);
+        }
+
+        const bool hovered = (hoveredOverflowItem_ == item.id) && item.enabled;
+        if (item.isDragPill && item.enabled) {
+            brush_->SetColor(hovered ? theme_.dragPillHover : theme_.dragPillBg);
+            renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(z.rect, 4.0f, 4.0f), brush_.Get());
+        } else if (hovered) {
+            brush_->SetColor(theme_.buttonHover);
+            renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(z.rect, 4.0f, 4.0f), brush_.Get());
+        } else if (item.isAccentAction && item.enabled) {
+            D2D1_COLOR_F tint = theme_.buttonActive;
+            tint.a = 0.25f;
+            brush_->SetColor(tint);
+            renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(z.rect, 4.0f, 4.0f), brush_.Get());
+        }
+
+        const bool isCheckToggle = (item.id == ButtonId::Loop || item.id == ButtonId::Snap ||
+                                    item.id == ButtonId::LoudnessMatch);
+        std::wstring text;
+        if (isCheckToggle) {
+            text = (item.active ? L"✓  " : L"     ") + item.label;
+        } else if (item.active && item.id != ButtonId::Play) {
+            text = L"•  " + item.label;
+        } else {
+            text = item.label;
+        }
+
+        const float textLeft = z.rect.left + 8.0f;
+        const bool showHint = settings_.showShortcutHints && !item.shortcut.empty();
+        const float shortcutReserve = showHint ? 66.0f : 6.0f;
+        const D2D1_RECT_F labelRect = D2D1::RectF(textLeft, z.rect.top, std::max(textLeft + 10.0f, z.rect.right - shortcutReserve), z.rect.bottom);
+
+        if (!item.enabled) {
+            brush_->SetColor(theme_.textDisabled);
+        } else if (item.isDragPill) {
+            brush_->SetColor(D2D1::ColorF(D2D1::ColorF::White));
+        } else if (item.isAccentAction || (item.active && item.id != ButtonId::Play)) {
+            brush_->SetColor(theme_.accent);
+        } else {
+            brush_->SetColor(theme_.textPrimary);
+        }
+
+        renderTarget_->DrawTextW(
+            text.c_str(),
+            static_cast<UINT32>(text.size()),
+            leftBodyFormat_.Get(),
+            labelRect,
+            brush_.Get());
+
+        if (showHint) {
+            brush_->SetColor(item.enabled ? theme_.textSecondary : theme_.textDisabled);
+            badgeTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+            renderTarget_->DrawTextW(
+                item.shortcut.c_str(),
+                static_cast<UINT32>(item.shortcut.size()),
+                badgeTextFormat_.Get(),
+                D2D1::RectF(z.rect.right - 64.0f, z.rect.top, z.rect.right - 6.0f, z.rect.bottom),
+                brush_.Get());
+        }
+    }
+
+    renderTarget_->PopAxisAlignedClip();
     leftBodyFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
 }
 

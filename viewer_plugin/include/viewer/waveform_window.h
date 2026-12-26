@@ -106,6 +106,8 @@ private:
         Undo,
         Save,
         Convert,
+        Row1Overflow,
+        Row2Overflow,
         Settings,
         InfoBadge,
         AlsOpenLive,
@@ -234,6 +236,29 @@ private:
         D2D1_RECT_F rect{};
     };
 
+    enum class OverflowMenuKind {
+        None,
+        Row1,
+        Row2
+    };
+
+    struct OverflowMenuItem {
+        ButtonId id = ButtonId::None;
+        std::wstring label;
+        std::wstring shortcut;
+        bool active = false;
+        bool enabled = true;
+        bool isDragPill = false;
+        bool isAccentAction = false;
+        bool separatorBefore = false;
+    };
+
+    struct OverflowHitZone {
+        ButtonId id = ButtonId::None;
+        D2D1_RECT_F rect{};
+        bool enabled = true;
+    };
+
     struct ConvertHitZone {
         ConvertHitId id = ConvertHitId::None;
         D2D1_RECT_F rect{};
@@ -262,6 +287,10 @@ private:
         D2D1_RECT_F infoSummaryRect{};
         D2D1_RECT_F infoFontDecRect{};
         D2D1_RECT_F infoFontIncRect{};
+        D2D1_RECT_F row1OverflowBtnRect{};
+        D2D1_RECT_F row2OverflowBtnRect{};
+        std::vector<OverflowMenuItem> row1Overflow;
+        std::vector<OverflowMenuItem> row2Overflow;
         std::vector<ToolbarButton> buttons;
     };
 
@@ -449,6 +478,8 @@ private:
     ViewerSettings settings_{};
     bool settingsOpen_ = false;
     SettingsTab settingsTab_ = SettingsTab::General;
+    OverflowMenuKind openOverflowMenu_ = OverflowMenuKind::None;
+    ButtonId hoveredOverflowItem_ = ButtonId::None;
     bool infoPopupOpen_ = false;
     SettingsHitId hoveredSettingsItem_ = SettingsHitId::None;
     bool tooltipVisible_ = false;
