@@ -124,7 +124,7 @@ Write-Host ("    Size:   {0:N2} MB ({1:N0} bytes)" -f ($Item.Length / 1MB), $Ite
 Write-Host ("    SHA256: {0}" -f $Hash)
 Write-Host ""
 Write-Host "Next steps to publish a GitHub Release:" -ForegroundColor Yellow
-Write-Host "  1. Open https://github.com/HedleyLamaar/dopus-ableton-suite/releases/new"
+Write-Host "  1. Open https://github.com/HedleyLamaar/dopus-sound-editor/releases/new"
 Write-Host "  2. Create tag: v$AppVersion (target: main)"
 Write-Host "  3. Attach: $($Item.FullName)"
 Write-Host "  4. Include the SHA-256 above in release notes and publish."

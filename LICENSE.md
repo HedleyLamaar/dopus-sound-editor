@@ -1,8 +1,8 @@
 # DOpus Sound Editor for Ableton - Use Policy & License
 
 Copyright (c) 2026 Berkeley Goodloe. All rights reserved.
-Repository: https://github.com/HedleyLamaar/dopus-ableton-suite
-Contact: GitHub (@HedleyLamaar) - https://github.com/HedleyLamaar/dopus-ableton-suite/issues
+Repository: https://github.com/HedleyLamaar/dopus-sound-editor
+Contact: GitHub (@HedleyLamaar) - https://github.com/HedleyLamaar/dopus-sound-editor/issues
 Target Platform: Windows 10 / Windows 11 (x64 only)
 
 ---

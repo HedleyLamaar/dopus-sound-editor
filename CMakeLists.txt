@@ -7,10 +7,10 @@ project(dopus_ableton_suite
 )
 
 if(NOT WIN32)
-    message(FATAL_ERROR "dopus-ableton-suite targets Windows 10/11 x64 (MSVC / Win32 / Direct2D / WASAPI).")
+    message(FATAL_ERROR "dopus-sound-editor targets Windows 10/11 x64 (MSVC / Win32 / Direct2D / WASAPI).")
 endif()
 if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
-    message(FATAL_ERROR "dopus-ableton-suite supports 64-bit Windows (x64) only.")
+    message(FATAL_ERROR "dopus-sound-editor supports 64-bit Windows (x64) only.")
 endif()
 
 set(CMAKE_CXX_STANDARD 20)

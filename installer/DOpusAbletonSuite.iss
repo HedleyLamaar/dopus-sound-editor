@@ -1,6 +1,6 @@
 ; DOpus Sound Editor for Ableton - Inno Setup 6 Installer Script (Windows 10/11 x64 only)
 ; Author: Berkeley Goodloe (@HedleyLamaar)
-; Repository: https://github.com/HedleyLamaar/dopus-ableton-suite
+; Repository: https://github.com/HedleyLamaar/dopus-sound-editor
 
 #ifndef MyAppVersion
   #define MyAppVersion "1.0.0"
@@ -12,8 +12,8 @@
 
 #define MyAppName "DOpus Sound Editor for Ableton"
 #define MyAppPublisher "Berkeley Goodloe"
-#define MyAppURL "https://github.com/HedleyLamaar/dopus-ableton-suite"
-#define MyAppSupportURL "https://github.com/HedleyLamaar/dopus-ableton-suite/issues"
+#define MyAppURL "https://github.com/HedleyLamaar/dopus-sound-editor"
+#define MyAppSupportURL "https://github.com/HedleyLamaar/dopus-sound-editor/issues"
 
 [Setup]
 AppId={{6B4C89E1-7A2F-4E3D-9B18-C4F2A7D5E831}

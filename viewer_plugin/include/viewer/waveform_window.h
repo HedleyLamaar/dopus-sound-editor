@@ -411,6 +411,7 @@ private:
     void DrawCenterMessage(const D2D1_RECT_F& rect, std::wstring_view text, bool isError);
     void DrawAlsXRayView();
     void DrawTooltipOverlay(const LayoutMetrics& layout);
+    void DrawSelectionTooltipOverlay(const LayoutMetrics& layout);
     void DrawSettingsPopover(const LayoutMetrics& layout);
     void DrawConvertOverlay(const LayoutMetrics& layout);
     void CloseOverflowMenu() noexcept;
@@ -511,6 +512,9 @@ private:
     SettingsHitId hoveredSettingsItem_ = SettingsHitId::None;
     bool tooltipVisible_ = false;
     ButtonId tooltipButton_ = ButtonId::None;
+    bool hoveringSelection_ = false;
+    bool selectionTooltipVisible_ = false;
+    D2D1_POINT_2F cursorPosDip_{0.0f, 0.0f};
     std::array<COLORREF, 16> customPalette_{};
 
     // Convert overlay state & background worker

@@ -367,7 +367,7 @@ UpdateCheckResult CheckGitHubForUpdates(const std::shared_ptr<CancelableWinHttp>
     if (HttpGetUtf8(
             cancelCtrl,
             L"api.github.com",
-            L"/repos/HedleyLamaar/dopus-ableton-suite/releases/latest",
+            L"/repos/HedleyLamaar/dopus-sound-editor/releases/latest",
             L"application/vnd.github+json",
             relStatus,
             relBody)) {
@@ -403,7 +403,7 @@ UpdateCheckResult CheckGitHubForUpdates(const std::shared_ptr<CancelableWinHttp>
     if (HttpGetUtf8(
             cancelCtrl,
             L"raw.githubusercontent.com",
-            L"/HedleyLamaar/dopus-ableton-suite/main/version.json",
+            L"/HedleyLamaar/dopus-sound-editor/main/version.json",
             L"application/json",
             rawStatus,
             rawBody)) {

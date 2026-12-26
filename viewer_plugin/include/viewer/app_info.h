@@ -21,12 +21,12 @@ inline constexpr std::wstring_view kAppName = L"DOpus Sound Editor for Ableton";
 inline constexpr std::wstring_view kSuiteName = L"DOpus Sound Editor for Ableton";
 inline constexpr std::wstring_view kAuthorName = L"Berkeley Goodloe";
 inline constexpr std::wstring_view kGitHubOwner = L"HedleyLamaar";
-inline constexpr std::wstring_view kGitHubRepo = L"dopus-ableton-suite";
+inline constexpr std::wstring_view kGitHubRepo = L"dopus-sound-editor";
 inline constexpr std::wstring_view kGitHubRepoUrl =
-    L"https://github.com/HedleyLamaar/dopus-ableton-suite";
+    L"https://github.com/HedleyLamaar/dopus-sound-editor";
 inline constexpr std::wstring_view kGitHubReleasesUrl =
-    L"https://github.com/HedleyLamaar/dopus-ableton-suite/releases/latest";
+    L"https://github.com/HedleyLamaar/dopus-sound-editor/releases/latest";
 inline constexpr std::wstring_view kUsePolicyUrl =
-    L"https://github.com/HedleyLamaar/dopus-ableton-suite/blob/main/LICENSE.md";
+    L"https://github.com/HedleyLamaar/dopus-sound-editor/blob/main/LICENSE.md";
 
 } // namespace viewer

@@ -2,7 +2,7 @@
 
 Production-grade **Viewer Plugin DLL**, **companion CLI helper**, and **JScript Add-in** for **Directory Opus 13** (**Windows 10 / Windows 11 x64 only**) tailored to **Ableton Live 12**.
 
-- **Author:** Berkeley Goodloe — contact via GitHub ([@HedleyLamaar](https://github.com/HedleyLamaar/dopus-ableton-suite/issues))
+- **Author:** Berkeley Goodloe — contact via GitHub ([@HedleyLamaar](https://github.com/HedleyLamaar/dopus-sound-editor/issues))
 - **License / Use Policy:** Free to use untouched, provided **AS-IS** with no warranty. Modified versions may not be attributed to Berkeley Goodloe. See [`LICENSE.md`](LICENSE.md) and [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
 - **Platform:** Windows 10 / Windows 11 **64-bit (x64) only**.
 
@@ -10,7 +10,7 @@ Production-grade **Viewer Plugin DLL**, **companion CLI helper**, and **JScript 
 
 ## Install (End Users)
 
-1. Download the latest **`DOpusSoundEditorForAbleton-Setup-x64-v1.0.0.exe`** from the [GitHub Releases](https://github.com/HedleyLamaar/dopus-ableton-suite/releases) page.
+1. Download the latest **`DOpusSoundEditorForAbleton-Setup-x64-v1.0.0.exe`** from the [GitHub Releases](https://github.com/HedleyLamaar/dopus-sound-editor/releases) page.
 2. Run the setup wizard (requires Administrator privileges to install into `C:\Program Files\GPSoftware\Directory Opus\Viewers\`).
    - Automatically detects your Directory Opus 13 install folder from the registry.
    - Removes any legacy `%AppData%\GPSoftware\Directory Opus\Viewers\dopus_ableton_viewer.dll` copy to prevent duplicates.

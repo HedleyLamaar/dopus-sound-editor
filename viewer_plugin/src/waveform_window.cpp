@@ -602,6 +602,8 @@ void WaveformWindow::ClearSelection() noexcept {
     hasSelection_ = false;
     selStartFrame_ = 0;
     selEndFrame_ = 0;
+    hoveringSelection_ = false;
+    selectionTooltipVisible_ = false;
     SyncPlayerRegion();
 }
 
@@ -1513,6 +1515,8 @@ void WaveformWindow::ResetTooltipTimer(ButtonId hovered) {
         return;
     }
     if (hovered != tooltipButton_) {
+        hoveringSelection_ = false;
+        selectionTooltipVisible_ = false;
         tooltipButton_ = hovered;
         tooltipVisible_ = false;
         if (hwnd_ != nullptr && ::IsWindow(hwnd_)) {
@@ -1527,6 +1531,8 @@ void WaveformWindow::HideTooltip() noexcept {
     }
     tooltipButton_ = ButtonId::None;
     tooltipVisible_ = false;
+    hoveringSelection_ = false;
+    selectionTooltipVisible_ = false;
 }
 
 void WaveformWindow::ExecuteButtonAction(ButtonId id, bool shiftHeld, bool rightClick) {
@@ -1834,9 +1840,14 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             if (wParam == kTooltipTimerId) {
                 ::KillTimer(hwnd_, kTooltipTimerId);
                 if (settings_.showTooltips && !settingsOpen_ && !convertOpen_ &&
-                    openOverflowMenu_ == OverflowMenuKind::None && tooltipButton_ != ButtonId::None) {
-                    tooltipVisible_ = true;
-                    ::InvalidateRect(hwnd_, nullptr, FALSE);
+                    openOverflowMenu_ == OverflowMenuKind::None) {
+                    if (tooltipButton_ != ButtonId::None) {
+                        tooltipVisible_ = true;
+                        ::InvalidateRect(hwnd_, nullptr, FALSE);
+                    } else if (hoveringSelection_ && HasSelection()) {
+                        selectionTooltipVisible_ = true;
+                        ::InvalidateRect(hwnd_, nullptr, FALSE);
+                    }
                 }
                 return 0;
             }
@@ -2097,6 +2108,14 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                        pointerMode_ == PointerMode::DraggingSelEnd) {
                 if (HasSelection()) {
                     player_.SeekToFrame(selStartFrame_);
+                    if (settings_.showTooltips) {
+                        tooltipButton_ = ButtonId::None;
+                        tooltipVisible_ = false;
+                        hoveringSelection_ = true;
+                        selectionTooltipVisible_ = true;
+                    }
+                } else {
+                    HideTooltip();
                 }
                 ::InvalidateRect(hwnd_, nullptr, FALSE);
             } else if (pointerMode_ == PointerMode::PendingDragToLive) {
@@ -2224,6 +2243,7 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             const int pxY = GET_Y_LPARAM(lParam);
             const float x = PxToDip(pxX);
             const float y = PxToDip(pxY);
+            cursorPosDip_ = D2D1::Point2F(x, y);
 
             if (viewMode_ == ViewMode::AlsProject) {
                 ButtonId newHover = ButtonId::None;
@@ -2311,6 +2331,14 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             if (pointerMode_ == PointerMode::Selecting && loadState_ == LoadState::Ready) {
                 const uint64_t curFrame = DipXToFrame(x, layout.canvasRect);
                 SetSelectionFrames(selectAnchorFrame_, curFrame, true);
+                if (settings_.showTooltips && HasSelection()) {
+                    tooltipButton_ = ButtonId::None;
+                    tooltipVisible_ = false;
+                    hoveringSelection_ = true;
+                    selectionTooltipVisible_ = true;
+                } else {
+                    HideTooltip();
+                }
                 ::InvalidateRect(hwnd_, nullptr, FALSE);
                 return 0;
             }
@@ -2318,6 +2346,14 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             if (pointerMode_ == PointerMode::DraggingSelStart && loadState_ == LoadState::Ready) {
                 const uint64_t curFrame = DipXToFrame(x, layout.canvasRect);
                 SetSelectionFrames(curFrame, selEndFrame_, true);
+                if (settings_.showTooltips && HasSelection()) {
+                    tooltipButton_ = ButtonId::None;
+                    tooltipVisible_ = false;
+                    hoveringSelection_ = true;
+                    selectionTooltipVisible_ = true;
+                } else {
+                    HideTooltip();
+                }
                 ::InvalidateRect(hwnd_, nullptr, FALSE);
                 return 0;
             }
@@ -2325,12 +2361,21 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             if (pointerMode_ == PointerMode::DraggingSelEnd && loadState_ == LoadState::Ready) {
                 const uint64_t curFrame = DipXToFrame(x, layout.canvasRect);
                 SetSelectionFrames(selStartFrame_, curFrame, true);
+                if (settings_.showTooltips && HasSelection()) {
+                    tooltipButton_ = ButtonId::None;
+                    tooltipVisible_ = false;
+                    hoveringSelection_ = true;
+                    selectionTooltipVisible_ = true;
+                } else {
+                    HideTooltip();
+                }
                 ::InvalidateRect(hwnd_, nullptr, FALSE);
                 return 0;
             }
 
             if (pointerMode_ == PointerMode::DraggingMarker && loadState_ == LoadState::Ready &&
                 draggingMarkerIdx_ >= 0) {
+                HideTooltip();
                 const uint64_t curFrame = DipXToFrame(x, layout.canvasRect);
                 MoveMarker(static_cast<size_t>(draggingMarkerIdx_), curFrame, true);
                 ::SetCursor(::LoadCursorW(nullptr, IDC_SIZEWE));
@@ -2339,6 +2384,7 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             }
 
             if (pointerMode_ == PointerMode::Panning && loadState_ == LoadState::Ready) {
+                HideTooltip();
                 const float deltaDip = PxToDip(pxX - lastPanX_);
                 lastPanX_ = pxX;
                 PanByDipDelta(deltaDip);
@@ -2369,12 +2415,45 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 ::SetCursor(::LoadCursorW(nullptr, IDC_ARROW));
             }
 
-            if (btn != hoveredButton_) {
-                hoveredButton_ = btn;
-                ResetTooltipTimer(btn);
-                ::InvalidateRect(hwnd_, nullptr, FALSE);
-            } else if (btn != ButtonId::None && !tooltipVisible_) {
-                ResetTooltipTimer(btn);
+            const bool overSelection =
+                loadState_ == LoadState::Ready &&
+                audioBuffer_ &&
+                HasSelection() &&
+                btn == ButtonId::None &&
+                hoveredMkr < 0 &&
+                PointInRect(x, y, layout.canvasRect) &&
+                x >= FrameToDipX(selStartFrame_, layout.canvasRect) &&
+                x <= FrameToDipX(selEndFrame_, layout.canvasRect);
+
+            if (btn != ButtonId::None) {
+                if (btn != hoveredButton_) {
+                    hoveredButton_ = btn;
+                    ResetTooltipTimer(btn);
+                    ::InvalidateRect(hwnd_, nullptr, FALSE);
+                } else if (!tooltipVisible_) {
+                    ResetTooltipTimer(btn);
+                }
+            } else if (overSelection && settings_.showTooltips) {
+                const bool wasHoveringBtn = (hoveredButton_ != ButtonId::None);
+                hoveredButton_ = ButtonId::None;
+                tooltipButton_ = ButtonId::None;
+                tooltipVisible_ = false;
+                const bool wasHoveringSel = hoveringSelection_;
+                hoveringSelection_ = true;
+                if (selectionTooltipVisible_ || wasHoveringBtn) {
+                    ::InvalidateRect(hwnd_, nullptr, FALSE);
+                } else if (!wasHoveringSel && hwnd_ != nullptr && ::IsWindow(hwnd_)) {
+                    ::SetTimer(hwnd_, kTooltipTimerId, 420, nullptr);
+                }
+            } else {
+                const bool needsRepaint = (hoveredButton_ != ButtonId::None) || selectionTooltipVisible_;
+                hoveredButton_ = ButtonId::None;
+                if (tooltipButton_ != ButtonId::None || tooltipVisible_ || hoveringSelection_ || selectionTooltipVisible_) {
+                    HideTooltip();
+                }
+                if (needsRepaint) {
+                    ::InvalidateRect(hwnd_, nullptr, FALSE);
+                }
             }
             return 0;
         }
@@ -3370,6 +3449,8 @@ void WaveformWindow::Render() {
         DrawOverflowMenu(layout);
     } else if (tooltipVisible_ && settings_.showTooltips) {
         DrawTooltipOverlay(layout);
+    } else if (selectionTooltipVisible_ && settings_.showTooltips) {
+        DrawSelectionTooltipOverlay(layout);
     }
 
     const HRESULT hr = renderTarget_->EndDraw();
@@ -4723,6 +4804,50 @@ void WaveformWindow::DrawTooltipOverlay(const LayoutMetrics& layout) {
         smallBtnFormat_.Get(),
         tipRect,
         brush_.Get());
+}
+
+void WaveformWindow::DrawSelectionTooltipOverlay(const LayoutMetrics& layout) {
+    if (!HasSelection() || !settings_.showTooltips) {
+        return;
+    }
+
+    constexpr wchar_t kText[] = L"Alt+Drag selection to Ableton Live 12";
+    const UINT32 textLen = static_cast<UINT32>(std::wcslen(kText));
+    const float maxW = std::max(120.0f, layout.clientRect.right - 16.0f);
+    const float tipW = std::min(maxW, std::max(130.0f, static_cast<float>(textLen) * 6.3f + 18.0f));
+    constexpr float kTipH = 24.0f;
+
+    float left = cursorPosDip_.x + 14.0f;
+    if (left + tipW > layout.clientRect.right - 8.0f) {
+        const float flipped = cursorPosDip_.x - tipW - 10.0f;
+        left = (flipped >= 8.0f)
+            ? flipped
+            : std::max(8.0f, layout.clientRect.right - 8.0f - tipW);
+    }
+
+    float top = cursorPosDip_.y + 18.0f;
+    if (top + kTipH > layout.clientRect.bottom - 4.0f) {
+        top = std::max(4.0f, cursorPosDip_.y - kTipH - 10.0f);
+    }
+
+    const D2D1_RECT_F tipRect = D2D1::RectF(left, top, left + tipW, top + kTipH);
+    const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(tipRect, 4.0f, 4.0f);
+
+    brush_->SetColor(theme_.toolbarBg);
+    renderTarget_->FillRoundedRectangle(rr, brush_.Get());
+    brush_->SetColor(theme_.accent);
+    renderTarget_->DrawRoundedRectangle(rr, brush_.Get(), 1.0f);
+
+    renderTarget_->PushAxisAlignedClip(tipRect, D2D1_ANTIALIAS_MODE_ALIASED);
+    brush_->SetColor(theme_.textPrimary);
+    smallBtnFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+    renderTarget_->DrawTextW(
+        kText,
+        textLen,
+        smallBtnFormat_.Get(),
+        tipRect,
+        brush_.Get());
+    renderTarget_->PopAxisAlignedClip();
 }
 
 void WaveformWindow::OpenConvertDialog() {
