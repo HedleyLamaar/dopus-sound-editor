@@ -12,7 +12,7 @@
 
 function OnInit(initData) {
     initData.name = "DOpus Sound Editor for Ableton";
-    initData.version = "1.1.1";
+    initData.version = "1.1.2";
     initData.copyright = "Berkeley Goodloe";
     initData.url = "https://github.com/HedleyLamaar/dopus-sound-editor";
     initData.desc = "SQLite-cached BPM, Key/Camelot, LUFS, Peak, Format, .asd status, .als info columns, .asd sidecar sync, batch silence slicing, auto-tag BPM/Key metadata, and Key/BPM smart-rename (Windows x64).";

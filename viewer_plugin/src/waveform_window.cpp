@@ -983,9 +983,14 @@ bool WaveformWindow::SelectAndLoopMarkerSegmentAtFrame(uint64_t frame) {
         return false;
     }
     SetSelectionFrames(segStart, segEnd, false);
-    player_.SetLoopEnabled(true);
+    const bool shouldLoop = ShouldLoopMarkerSegment(segStart, segEnd);
+    player_.SetLoopEnabled(shouldLoop);
     player_.SeekToFrame(segStart);
-    ShowToast(L"Looping marker segment (drag to Live!)", false);
+    ShowToast(
+        shouldLoop
+            ? L"Looping marker segment (drag to Live!)"
+            : L"Selected short marker segment (one-shot)",
+        false);
     return true;
 }
 
@@ -1026,16 +1031,43 @@ WaveformWindow::MarkerSegment WaveformWindow::ComputeMarkerSegmentAtFrame(uint64
     return seg;
 }
 
+bool WaveformWindow::ShouldLoopMarkerSegment(uint64_t startFrame, uint64_t endFrame) const noexcept {
+    if (settings_.markerMinLoopSec <= 0.0f) {
+        return true;
+    }
+    if (!audioBuffer_ || audioBuffer_->sampleRate == 0 || endFrame <= startFrame) {
+        return false;
+    }
+    const double durSec = static_cast<double>(endFrame - startFrame) / static_cast<double>(audioBuffer_->sampleRate);
+    return durSec >= static_cast<double>(settings_.markerMinLoopSec) - 1e-6;
+}
+
+void WaveformWindow::AdjustMarkerMinLoop(int deltaTenths) {
+    const int curTenths = static_cast<int>(std::lround(std::clamp(settings_.markerMinLoopSec, 0.0f, 5.0f) * 10.0f));
+    const int nextTenths = std::clamp(curTenths + deltaTenths, 0, 50);
+    settings_.markerMinLoopSec = static_cast<float>(nextTenths) / 10.0f;
+    settings_.Save();
+    if (hwnd_ != nullptr) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+    if (nextTenths == 0) {
+        ShowToast(L"Marker min loop: Off (always loop)", false);
+    } else {
+        ShowToast(std::format(L"Marker min loop: {:.1f} s", settings_.markerMinLoopSec), false);
+    }
+}
+
 void WaveformWindow::BeginMarkerSegmentHoldLoop(const MarkerSegment& seg) {
     if (!seg.valid) {
         return;
     }
     if (markerHoldLoop_.active) {
-        UpdateMarkerSegmentHoldLoop(seg);
-        return;
+        EndMarkerSegmentHoldLoop();
     }
 
+    const bool shouldLoop = ShouldLoopMarkerSegment(seg.startFrame, seg.endFrame);
     markerHoldLoop_.active = true;
+    markerHoldLoop_.isOneShot = !shouldLoop;
     markerHoldLoop_.wasLoopEnabled = player_.IsLoopEnabled();
     markerHoldLoop_.prevPlayhead = player_.GetPlayheadFrame();
     markerHoldLoop_.segStart = seg.startFrame;
@@ -1043,7 +1075,7 @@ void WaveformWindow::BeginMarkerSegmentHoldLoop(const MarkerSegment& seg) {
     markerHoldLoop_.segIndex = seg.segmentIndex;
 
     player_.SetPlayRegion(seg.startFrame, seg.endFrame);
-    player_.SetLoopEnabled(true);
+    player_.SetLoopEnabled(shouldLoop);
     player_.SeekToFrame(seg.startFrame);
     player_.Play();
 }
@@ -1062,10 +1094,13 @@ void WaveformWindow::UpdateMarkerSegmentHoldLoop(const MarkerSegment& seg) {
         return;
     }
 
+    const bool shouldLoop = ShouldLoopMarkerSegment(seg.startFrame, seg.endFrame);
+    markerHoldLoop_.isOneShot = !shouldLoop;
     markerHoldLoop_.segStart = seg.startFrame;
     markerHoldLoop_.segEnd = seg.endFrame;
     markerHoldLoop_.segIndex = seg.segmentIndex;
 
+    player_.SetLoopEnabled(shouldLoop);
     player_.SetPlayRegion(seg.startFrame, seg.endFrame);
     player_.SeekToFrame(seg.startFrame);
     if (!player_.IsPlaying()) {
@@ -1710,6 +1745,14 @@ void WaveformWindow::ExecuteSettingsItem(SettingsHitId item) {
             break;
         }
 
+        case SettingsHitId::MarkerMinLoopDec:
+            AdjustMarkerMinLoop(-1);
+            break;
+
+        case SettingsHitId::MarkerMinLoopInc:
+            AdjustMarkerMinLoop(1);
+            break;
+
         case SettingsHitId::InfoFontDec:
             AdjustInfoFontSize(-1.0f);
             break;
@@ -2006,6 +2049,10 @@ void WaveformWindow::ExecuteButtonAction(ButtonId id, bool shiftHeld, bool right
 
     if (loadState_ != LoadState::Ready || !audioBuffer_) {
         return;
+    }
+
+    if (markerHoldLoop_.active && markerHoldLoop_.isOneShot) {
+        EndMarkerSegmentHoldLoop();
     }
 
     const uint64_t selA = HasSelection() ? selStartFrame_ : 0;
@@ -2325,6 +2372,10 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             const bool playing = (wParam != 0);
             if (!playing) {
                 followPausedByUser_ = false;
+                if (markerHoldLoop_.active && markerHoldLoop_.isOneShot &&
+                    pointerMode_ != PointerMode::LoopingMarkerSegment) {
+                    EndMarkerSegmentHoldLoop();
+                }
             }
             SyncPlaybackTimer(playing);
             ::InvalidateRect(hwnd_, nullptr, FALSE);
@@ -2589,6 +2640,9 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
 
                 const int markerHit = HitTestMarker(x, y, layout);
                 if (markerHit >= 0) {
+                    if (markerHoldLoop_.active && markerHoldLoop_.isOneShot) {
+                        EndMarkerSegmentHoldLoop();
+                    }
                     selectedMarkerIdx_ = markerHit;
                     draggingMarkerIdx_ = markerHit;
                     markerDragDirty_ = false;
@@ -2614,6 +2668,9 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
 
             if ((PointInRect(x, y, layout.canvasRect) || PointInRect(x, y, layout.rulerRect)) &&
                 loadState_ == LoadState::Ready && audioBuffer_) {
+                if (markerHoldLoop_.active && markerHoldLoop_.isOneShot) {
+                    EndMarkerSegmentHoldLoop();
+                }
                 // Alt+Drag anywhere inside the selection starts OLE drag straight to Ableton Live 12.
                 if (altHeld && HasSelection()) {
                     const float x0 = FrameToDipX(selStartFrame_, layout.canvasRect);
@@ -2717,7 +2774,9 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             } else if (pointerMode_ == PointerMode::DraggingGainSlider) {
                 ::InvalidateRect(hwnd_, nullptr, FALSE);
             } else if (pointerMode_ == PointerMode::LoopingMarkerSegment) {
-                EndMarkerSegmentHoldLoop();
+                if (!markerHoldLoop_.isOneShot || !player_.IsPlaying()) {
+                    EndMarkerSegmentHoldLoop();
+                }
                 ::InvalidateRect(hwnd_, nullptr, FALSE);
             } else if (pointerMode_ == PointerMode::PendingDragMarkerSegmentToLive) {
                 pendingDragSegValid_ = false;
@@ -4527,6 +4586,9 @@ void WaveformWindow::PanByDipDelta(float dipDeltaX) noexcept {
 }
 
 void WaveformWindow::TogglePlaybackWithFollow() {
+    if (markerHoldLoop_.active && markerHoldLoop_.isOneShot) {
+        EndMarkerSegmentHoldLoop();
+    }
     if (player_.IsPlaying()) {
         player_.Pause();
         followPausedByUser_ = false;
@@ -6334,7 +6396,7 @@ D2D1_RECT_F WaveformWindow::ComputeSettingsPopoverRect(const LayoutMetrics& layo
     constexpr float kPopW = 320.0f;
     const float colorPopH = (settings_.waveformStyle == 2) ? 389.0f : 339.0f;
     const float kPopH = (settingsTab_ == SettingsTab::General)
-        ? 312.0f
+        ? 338.0f
         : (settingsTab_ == SettingsTab::ColorsAndDsp ? colorPopH : 282.0f);
     const float w = layout.clientRect.right;
     const float right = std::max(std::min(kPopW, w - 8.0f) + 8.0f, w - 8.0f);
@@ -6377,6 +6439,11 @@ std::vector<WaveformWindow::SettingsHitZone> WaveformWindow::BuildSettingsHitZon
             y += 24.0f;
         }
         y += 2.0f;
+
+        // Marker min loop length row: [-] [+] on the right
+        zones.push_back({SettingsHitId::MarkerMinLoopInc, D2D1::RectF(pop.right - 34.0f, y + 1.0f, pop.right - 8.0f, y + 21.0f)});
+        zones.push_back({SettingsHitId::MarkerMinLoopDec, D2D1::RectF(pop.right - 64.0f, y + 1.0f, pop.right - 38.0f, y + 21.0f)});
+        y += 26.0f;
 
         // Info text size row: [-] [+] on the right
         zones.push_back({SettingsHitId::InfoFontInc, D2D1::RectF(pop.right - 34.0f, y + 1.0f, pop.right - 8.0f, y + 21.0f)});
@@ -6660,6 +6727,21 @@ void WaveformWindow::DrawSettingsPopover(const LayoutMetrics& layout) {
         drawRow(SettingsHitId::ToggleLoudnessMatch, std::wstring(settings_.loudnessMatchEnabled ? L"[✓] " : L"[  ] ") + L"Loudness match (-14 LUFS)");
         drawRow(SettingsHitId::ToggleAutoSaveTags,  std::wstring(settings_.autoSaveBpmKeyMetadata ? L"[✓] " : L"[  ] ") + L"Auto-save BPM/Key to file tags");
         drawRow(SettingsHitId::CycleThemeMode,      std::format(L"Theme: {}  (click to cycle)", themeStr));
+
+        // Marker segment minimum loop length row: [-] [+] on the right
+        const D2D1_RECT_F minLoopDecR = findZone(SettingsHitId::MarkerMinLoopDec);
+        const std::wstring minLoopLbl = (settings_.markerMinLoopSec <= 0.001f)
+            ? L"Marker min loop: Off (0 s)"
+            : std::format(L"Marker min loop: {:.1f} s", settings_.markerMinLoopSec);
+        brush_->SetColor(theme_.textPrimary);
+        renderTarget_->DrawTextW(
+            minLoopLbl.c_str(),
+            static_cast<UINT32>(minLoopLbl.size()),
+            leftBodyFormat_.Get(),
+            D2D1::RectF(pop.left + 12.0f, minLoopDecR.top, minLoopDecR.left - 4.0f, minLoopDecR.bottom),
+            brush_.Get());
+        drawMiniAction(SettingsHitId::MarkerMinLoopDec, L"-");
+        drawMiniAction(SettingsHitId::MarkerMinLoopInc, L"+");
 
         // Info text size row
         const D2D1_RECT_F infoDecR = findZone(SettingsHitId::InfoFontDec);
@@ -6973,7 +7055,10 @@ void WaveformWindow::DrawMarkerSegmentTooltipOverlay(const LayoutMetrics& layout
         return;
     }
 
-    constexpr wchar_t kText[] = L"Hold to loop segment  •  Alt+Drag to Ableton Live 12";
+    const bool isShortOneShot = !ShouldLoopMarkerSegment(hoveredMarkerSegStart_, hoveredMarkerSegEnd_);
+    const wchar_t* kText = isShortOneShot
+        ? L"Click to play one-shot  •  Alt+Drag to Ableton Live 12"
+        : L"Hold to loop segment  •  Alt+Drag to Ableton Live 12";
     const UINT32 textLen = static_cast<UINT32>(std::wcslen(kText));
     const float maxW = std::max(120.0f, layout.clientRect.right - 16.0f);
     const float tipW = std::min(maxW, std::max(160.0f, static_cast<float>(textLen) * 6.0f + 18.0f));

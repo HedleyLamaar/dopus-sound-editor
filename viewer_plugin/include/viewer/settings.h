@@ -32,6 +32,7 @@ struct ViewerSettings {
     float stripSilenceThresholdDbfs = -48.0f; // -60, -48, -36, -24
     float stripSilencePadMs = 5.0f;         // 0, 5, 10, 20
     float defaultFadeMs = 3.0f;             // 1, 3, 5, 10
+    float markerMinLoopSec = 0.4f;          // 0.0f = disabled (always loop); default 0.4 s (0.0 .. 5.0 s)
     float infoFontSizeDip = 11.0f;          // 8.0f .. 22.0f
     float uiScale = 1.0f;                   // 0.75f .. 2.0f (overall UI zoom)
     int themeMode = 0;                      // 0 = Auto, 1 = Dark, 2 = Light
@@ -117,6 +118,10 @@ struct ViewerSettings {
             ::GetPrivateProfileIntW(L"Viewer", L"DefaultFadeTenthsMs", 30, path.c_str()));
         defaultFadeMs = std::clamp(static_cast<float>(fadeTenths) / 10.0f, 0.5f, 25.0f);
 
+        const int markerMinLoopMs = static_cast<int>(
+            ::GetPrivateProfileIntW(L"Viewer", L"MarkerMinLoopMs", 400, path.c_str()));
+        markerMinLoopSec = std::clamp(static_cast<float>(markerMinLoopMs) / 1000.0f, 0.0f, 5.0f);
+
         const int infoFontTenths = static_cast<int>(
             ::GetPrivateProfileIntW(L"Viewer", L"InfoFontSizeTenthsDip", 110, path.c_str()));
         infoFontSizeDip = std::clamp(static_cast<float>(infoFontTenths) / 10.0f, 8.0f, 22.0f);
@@ -186,6 +191,7 @@ struct ViewerSettings {
         writeInt(L"StripSilenceThresholdDb", static_cast<int>(stripSilenceThresholdDbfs));
         writeInt(L"StripSilencePadMs", static_cast<int>(stripSilencePadMs));
         writeInt(L"DefaultFadeTenthsMs", static_cast<int>(defaultFadeMs * 10.0f));
+        writeInt(L"MarkerMinLoopMs", static_cast<int>(std::lround(std::clamp(markerMinLoopSec, 0.0f, 5.0f) * 1000.0f)));
         writeInt(L"InfoFontSizeTenthsDip", static_cast<int>(infoFontSizeDip * 10.0f + 0.5f));
         writeInt(L"UiScalePercent", static_cast<int>(uiScale * 100.0f + 0.5f));
         writeInt(L"ThemeMode", themeMode);

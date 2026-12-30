@@ -208,6 +208,8 @@ private:
         ToggleLoudnessMatch,
         ToggleAutoSaveTags,
         CycleThemeMode,
+        MarkerMinLoopDec,
+        MarkerMinLoopInc,
         InfoFontDec,
         InfoFontInc,
         UiScaleDec,
@@ -289,6 +291,7 @@ private:
 
     struct MarkerHoldLoopState {
         bool active = false;
+        bool isOneShot = false;
         bool wasLoopEnabled = false;
         uint64_t prevPlayhead = 0;
         uint64_t segStart = 0;
@@ -468,6 +471,8 @@ private:
     void JumpToMarker(bool next);
     bool SelectAndLoopMarkerSegmentAtFrame(uint64_t frame);
     [[nodiscard]] MarkerSegment ComputeMarkerSegmentAtFrame(uint64_t frame) const noexcept;
+    [[nodiscard]] bool ShouldLoopMarkerSegment(uint64_t startFrame, uint64_t endFrame) const noexcept;
+    void AdjustMarkerMinLoop(int deltaTenths);
     void BeginMarkerSegmentHoldLoop(const MarkerSegment& seg);
     void UpdateMarkerSegmentHoldLoop(const MarkerSegment& seg);
     void EndMarkerSegmentHoldLoop() noexcept;
