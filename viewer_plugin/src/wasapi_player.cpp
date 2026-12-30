@@ -440,6 +440,10 @@ void WasapiPlayer::AudioThreadMain(
 
     bool finishedNatural = false;
     bool draining = false;
+    uint64_t drainStartTick = 0;
+    const uint64_t drainMaxMs =
+        (static_cast<uint64_t>(bufferFrameCount) * 1000ULL) /
+        std::max<uint32_t>(1u, outSampleRate) + 80ULL;
 
     auto fillRenderBuffer = [&](UINT32 framesToWrite) -> bool {
         if (framesToWrite == 0) {
@@ -453,10 +457,6 @@ void WasapiPlayer::AudioThreadMain(
         }
 
         auto* outFloat = reinterpret_cast<float*>(rawOut);
-        if (draining) {
-            std::memset(outFloat, 0, static_cast<size_t>(framesToWrite) * outChannels * sizeof(float));
-            return SUCCEEDED(renderClient->ReleaseBuffer(framesToWrite, AUDCLNT_BUFFERFLAGS_SILENT));
-        }
 
         if (seekRequested_.exchange(false, std::memory_order_acq_rel)) {
             srcFramePos = static_cast<double>(seekTargetFrame_.load(std::memory_order_acquire));
@@ -477,6 +477,7 @@ void WasapiPlayer::AudioThreadMain(
         const double pitchRatio = (semitones == 0.0f) ? 1.0 : std::pow(2.0, static_cast<double>(semitones) / 12.0);
         const double stepFrames = srcStepPerOutFrame * pitchRatio;
         bool blockClipped = false;
+        UINT32 writtenFrames = 0;
 
         for (UINT32 f = 0; f < framesToWrite; ++f) {
             if (srcFramePos >= static_cast<double>(rEnd)) {
@@ -484,11 +485,9 @@ void WasapiPlayer::AudioThreadMain(
                     srcFramePos = static_cast<double>(rStart);
                     fadeInProgress = 0;
                 } else {
-                    // Pad remaining frames of this buffer with silence and enter drain phase.
-                    const size_t remainingSamples = static_cast<size_t>(framesToWrite - f) * outChannels;
-                    std::memset(outFloat + static_cast<size_t>(f) * outChannels, 0, remainingSamples * sizeof(float));
                     draining = true;
                     finishedNatural = true;
+                    drainStartTick = ::GetTickCount64();
                     break;
                 }
             }
@@ -526,6 +525,7 @@ void WasapiPlayer::AudioThreadMain(
             }
 
             srcFramePos += stepFrames;
+            ++writtenFrames;
         }
 
         if (blockClipped) {
@@ -537,7 +537,7 @@ void WasapiPlayer::AudioThreadMain(
             buffer->frameCount);
         playheadFrame_.store(clampedCursor, std::memory_order_release);
 
-        return SUCCEEDED(renderClient->ReleaseBuffer(framesToWrite, 0));
+        return SUCCEEDED(renderClient->ReleaseBuffer(writtenFrames, 0));
     };
 
     // Pre-fill initial buffer before starting the WASAPI stream.
@@ -553,11 +553,15 @@ void WasapiPlayer::AudioThreadMain(
         NotifyStateChanged(false);
         return;
     }
+    if (draining) {
+        drainStartTick = ::GetTickCount64();
+    }
 
     HANDLE waitHandles[2] = {stopEventHandle, bufferReadyEvent.Get()};
 
     while (playing_.load(std::memory_order_acquire)) {
-        const DWORD waitResult = ::WaitForMultipleObjects(2, waitHandles, FALSE, 200);
+        const DWORD waitTimeoutMs = draining ? 10u : 200u;
+        const DWORD waitResult = ::WaitForMultipleObjects(2, waitHandles, FALSE, waitTimeoutMs);
         if (waitResult == WAIT_OBJECT_0) {
             break; // Stop event signaled.
         }
@@ -571,8 +575,17 @@ void WasapiPlayer::AudioThreadMain(
             break; // e.g., AUDCLNT_E_DEVICE_INVALIDATED
         }
 
-        if (draining && paddingFrames == 0) {
-            break;
+        if (draining) {
+            if (seekRequested_.load(std::memory_order_acquire)) {
+                draining = false;
+                finishedNatural = false;
+            } else {
+                const uint64_t elapsedDrainMs = ::GetTickCount64() - drainStartTick;
+                if (paddingFrames == 0 || elapsedDrainMs >= drainMaxMs) {
+                    break;
+                }
+                continue;
+            }
         }
 
         const UINT32 availableFrames = (bufferFrameCount > paddingFrames)
