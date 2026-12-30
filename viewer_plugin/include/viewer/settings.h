@@ -20,6 +20,7 @@ struct ViewerSettings {
     bool snapZeroCrossing = true;
     bool microFadesOnDrag = true;
     bool loudnessMatchEnabled = false;
+    bool autoPlayOnSelect = false;
     bool autoSaveBpmKeyMetadata = false;
     bool infoBoxOpen = true;                // Info card defaults open when active; collapsible from bottom-right footer
     bool mixerBoxOpen = false;              // Mixer card defaults collapsed on first run; collapsible from bottom-left footer
@@ -83,6 +84,7 @@ struct ViewerSettings {
         snapZeroCrossing = ::GetPrivateProfileIntW(L"Viewer", L"SnapZeroCrossing", 1, path.c_str()) != 0;
         microFadesOnDrag = ::GetPrivateProfileIntW(L"Viewer", L"MicroFadesOnDrag", 1, path.c_str()) != 0;
         loudnessMatchEnabled = ::GetPrivateProfileIntW(L"Viewer", L"LoudnessMatchEnabled", 0, path.c_str()) != 0;
+        autoPlayOnSelect = ::GetPrivateProfileIntW(L"Viewer", L"AutoPlayOnSelect", 0, path.c_str()) != 0;
         autoSaveBpmKeyMetadata = ::GetPrivateProfileIntW(L"Viewer", L"AutoSaveBpmKeyMetadata", 0, path.c_str()) != 0;
         infoBoxOpen = ::GetPrivateProfileIntW(L"Viewer", L"InfoBoxOpen", 1, path.c_str()) != 0;
         mixerBoxOpen = ::GetPrivateProfileIntW(L"Viewer", L"MixerBoxOpen", 0, path.c_str()) != 0;
@@ -164,6 +166,7 @@ struct ViewerSettings {
         writeInt(L"SnapZeroCrossing", snapZeroCrossing ? 1 : 0);
         writeInt(L"MicroFadesOnDrag", microFadesOnDrag ? 1 : 0);
         writeInt(L"LoudnessMatchEnabled", loudnessMatchEnabled ? 1 : 0);
+        writeInt(L"AutoPlayOnSelect", autoPlayOnSelect ? 1 : 0);
         writeInt(L"AutoSaveBpmKeyMetadata", autoSaveBpmKeyMetadata ? 1 : 0);
         writeInt(L"InfoBoxOpen", infoBoxOpen ? 1 : 0);
         writeInt(L"MixerBoxOpen", mixerBoxOpen ? 1 : 0);

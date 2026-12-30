@@ -1,6 +1,6 @@
 <img width="366" height="509" alt="image" src="https://github.com/user-attachments/assets/3ccca55e-d361-4034-a1a6-11b06fa35068" />
 
-# DOpus Sound Editor for Ableton v1.1.0 (Windows x64)
+# DOpus Sound Editor for Ableton v1.1.1 (Windows x64)
 
 Production-grade **Viewer Plugin DLL**, **companion CLI helper**, and **JScript Add-in** for **Directory Opus 13** (**Windows 10 / Windows 11 x64 only**) tailored to **Ableton Live 12**.
 
@@ -12,7 +12,7 @@ Production-grade **Viewer Plugin DLL**, **companion CLI helper**, and **JScript 
 
 ## Install (End Users)
 
-1. Download the latest **`DOpusSoundEditorForAbleton-Setup-x64-v1.1.0.exe`** from the [GitHub Releases](https://github.com/HedleyLamaar/dopus-sound-editor/releases) page.
+1. Download the latest **`DOpusSoundEditorForAbleton-Setup-x64-v1.1.1.exe`** from the [GitHub Releases](https://github.com/HedleyLamaar/dopus-sound-editor/releases) page.
 2. Run the setup wizard (requires Administrator privileges to install into `C:\Program Files\GPSoftware\Directory Opus\Viewers\`).
    - Automatically detects your Directory Opus 13 install folder from the registry.
    - Removes any legacy `%AppData%\GPSoftware\Directory Opus\Viewers\dopus_ableton_viewer.dll` copy to prevent duplicates.
@@ -33,6 +33,7 @@ To uninstall, use **Windows Settings → Apps → Installed apps → DOpus Sound
   - Multi-level mipmapped peak + RMS waveform with **Filled**, **Outline**, and **Both** (`Filled + Outline`) styles, independent **Show Peak** / **Show RMS** visibility toggles, and mode-aware color customization (**Peak Line**, **Peak Fill**, **RMS Line**, **RMS Fill** — showing only applicable rows, each with a single clickable current-color rectangle).
   - Spectrogram heatmap / overlay modes, stereo L/R split lanes, DPI scaling, overall **UI Zoom** (`Ctrl +/-/0`), and Windows dark/light theme matching.
   - **WASAPI Shared-Mode** event-driven playback (`AUDCLNT_SHAREMODE_SHARED`) on an MMCSS `"Pro Audio"` thread—never conflicts with Ableton's ASIO interface. Automatically reverts `PAUSE` back to `PLAY` when non-looped playback finishes.
+  - **Autoplay on Select (`AUTO`, `A`):** Optional persistent toggle in the transport bar and **Settings → General** that automatically plays each audio sample as soon as it finishes loading (saved in `settings.ini`).
   - **Persistent Audition Mixer (`MIXER ▴/▾`, bottom-left):** Expandable floating card with smooth **Volume** (`-∞` to `0.0 dB` quadratic taper) and **Pan** (`50L`–`C`–`50R`) audition-only controls saved across sessions in `settings.ini`.
   - **Region Selection & Audio / Zero-Crossing Snap (`Z`):** Click-and-drag selection, resizable edges, tight snapping to non-silent audio bounds plus clean zero-crossings (preserving attack transients and release tails), seamless looping (`L`), varispeed pitch badge, and optional `-14 LUFS` loudness matching.
   - **Interactive Cue Markers & Dedicated Marker Bar (`M` / `Del` / `Ctrl+Shift+M`):** When a sample contains markers, a dedicated 22 DIP **Marker Bar** appears underneath the timeline ruler so marker tags never overlap tick labels. Click+hold on any segment (including before the first marker or after the last) to momentarily loop it, **`Alt + Drag`** a segment to bounce and drop it directly into Ableton Live 12, double-click pills to rename, drag to move, or split into numbered WAV slices.
@@ -68,7 +69,7 @@ cmake --build --preset x64-release
 powershell -ExecutionPolicy Bypass -File "scripts\deploy_plugin.ps1" -SkipBuild
 ```
 
-To build the distributable x64 installer (`dist\DOpusSoundEditorForAbleton-Setup-x64-v1.1.0.exe`):
+To build the distributable x64 installer (`dist\DOpusSoundEditorForAbleton-Setup-x64-v1.1.1.exe`):
 ```bat
 powershell -ExecutionPolicy Bypass -File "scripts\build_installer.ps1" -SkipBuild
 ```

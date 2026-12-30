@@ -653,6 +653,9 @@ void WaveformWindow::ApplyPendingLoadResult() {
         ResetViewRange();
         player_.SetBuffer(audioBuffer_);
         SyncAuditionGain();
+        if (settings_.autoPlayOnSelect) {
+            player_.Play();
+        }
         if (!delivery->metadataTagMessage.empty()) {
             ShowToast(delivery->metadataTagMessage, false);
         }
@@ -1614,6 +1617,15 @@ void WaveformWindow::ExecuteSettingsItem(SettingsHitId item) {
             ShowToast(settings_.showShortcutHints ? L"Shortcut hints: ON" : L"Shortcut hints: OFF", false);
             break;
 
+        case SettingsHitId::ToggleAutoPlay:
+            settings_.autoPlayOnSelect = !settings_.autoPlayOnSelect;
+            settings_.Save();
+            if (hwnd_ != nullptr) {
+                ::InvalidateRect(hwnd_, nullptr, FALSE);
+            }
+            ShowToast(settings_.autoPlayOnSelect ? L"Autoplay on select: ON" : L"Autoplay on select: OFF", false);
+            break;
+
         case SettingsHitId::ToggleDefaultSnap:
             settings_.snapZeroCrossing = !settings_.snapZeroCrossing;
             snapToZeroCrossing_ = settings_.snapZeroCrossing;
@@ -1896,6 +1908,16 @@ void WaveformWindow::ExecuteButtonAction(ButtonId id, bool shiftHeld, bool right
 
     if (id == ButtonId::UpdateBanner) {
         OpenUrlInBrowser(updateDownloadUrl_.empty() ? kGitHubReleasesUrl : updateDownloadUrl_);
+        return;
+    }
+
+    if (id == ButtonId::AutoPlay) {
+        settings_.autoPlayOnSelect = !settings_.autoPlayOnSelect;
+        settings_.Save();
+        if (hwnd_ != nullptr) {
+            ::InvalidateRect(hwnd_, nullptr, FALSE);
+        }
+        ShowToast(settings_.autoPlayOnSelect ? L"Autoplay on select: ON" : L"Autoplay on select: OFF", false);
         return;
     }
 
@@ -2299,9 +2321,9 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                             return 0;
                         }
                         const bool keepOpen = (openOverflowMenu_ == OverflowMenuKind::Row1) &&
-                            (ovHit == ButtonId::Loop || ovHit == ButtonId::Snap ||
-                             ovHit == ButtonId::SpecToggle || ovHit == ButtonId::PitchBadge ||
-                             ovHit == ButtonId::LoudnessMatch);
+                            (ovHit == ButtonId::Loop || ovHit == ButtonId::AutoPlay ||
+                             ovHit == ButtonId::Snap || ovHit == ButtonId::SpecToggle ||
+                             ovHit == ButtonId::PitchBadge || ovHit == ButtonId::LoudnessMatch);
                         if (!keepOpen) {
                             CloseOverflowMenu();
                         }
@@ -2375,6 +2397,7 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 const bool keepGainOpen = insideMixer || onInfoControls ||
                     outsideBtn == ButtonId::Play ||
                     outsideBtn == ButtonId::Loop ||
+                    outsideBtn == ButtonId::AutoPlay ||
                     outsideBtn == ButtonId::MixerBadge ||
                     outsideBtn == ButtonId::ClipBadge ||
                     outsideBtn == ButtonId::InfoBadge;
@@ -3402,6 +3425,11 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                     player_.SetLoopEnabled(!player_.IsLoopEnabled());
                     ::InvalidateRect(hwnd_, nullptr, FALSE);
                     return 0;
+                case 'A':
+                    if (!ctrlHeld) {
+                        ExecuteButtonAction(ButtonId::AutoPlay, false);
+                    }
+                    return 0;
                 case 'Z':
                     ExecuteButtonAction(ButtonId::Snap, false);
                     return 0;
@@ -3804,10 +3832,11 @@ WaveformWindow::LayoutMetrics WaveformWindow::ComputeLayout() const {
     const std::wstring pitchLabel = (pitchInt == 0) ? L"0st" : std::format(L"{:+}st", pitchInt);
 
     std::vector<R1Candidate> r1Items;
-    r1Items.reserve(7);
+    r1Items.reserve(8);
     r1Items.push_back({ButtonId::Play, 52.0f, player_.IsPlaying() ? L"PAUSE" : L"PLAY",
                        player_.IsPlaying() ? L"Pause" : L"Play", L"Space", player_.IsPlaying(), ready, false});
     r1Items.push_back({ButtonId::Loop, 44.0f, L"LOOP", L"Loop", L"L", player_.IsLoopEnabled(), ready, false});
+    r1Items.push_back({ButtonId::AutoPlay, 44.0f, L"AUTO", L"Autoplay on Select", L"A", settings_.autoPlayOnSelect, true, false});
     r1Items.push_back({ButtonId::Snap, 44.0f, L"SNAP", L"Audio & Zero-Cross Snap", L"Z", snapToZeroCrossing_, ready, false});
     r1Items.push_back({ButtonId::DragToLive, 86.0f, L"DRAG -> LIVE", L"Drag -> Ableton Live 12", L"", false, ready, true});
     r1Items.push_back({ButtonId::SpecToggle, 48.0f, specLabel, std::wstring(L"View: ") + specLabel, L"", settings_.specDisplayMode != 0, ready, false});
@@ -6095,7 +6124,7 @@ D2D1_RECT_F WaveformWindow::ComputeSettingsPopoverRect(const LayoutMetrics& layo
     constexpr float kPopW = 320.0f;
     const float colorPopH = (settings_.waveformStyle == 2) ? 314.0f : 264.0f;
     const float kPopH = (settingsTab_ == SettingsTab::General)
-        ? 264.0f
+        ? 288.0f
         : (settingsTab_ == SettingsTab::ColorsAndDsp ? colorPopH : 282.0f);
     const float w = layout.clientRect.right;
     const float right = std::max(std::min(kPopW, w - 8.0f) + 8.0f, w - 8.0f);
@@ -6125,6 +6154,7 @@ std::vector<WaveformWindow::SettingsHitZone> WaveformWindow::BuildSettingsHitZon
         const SettingsHitId ids[] = {
             SettingsHitId::ToggleTooltips,
             SettingsHitId::ToggleShortcutHints,
+            SettingsHitId::ToggleAutoPlay,
             SettingsHitId::ToggleDefaultSnap,
             SettingsHitId::ToggleDragFades,
             SettingsHitId::ToggleLoudnessMatch,
@@ -6254,6 +6284,8 @@ std::wstring WaveformWindow::GetTooltipTextForButton(ButtonId id) const {
             return tip(L"Play / Pause WASAPI audition", L"Space");
         case ButtonId::Loop:
             return tip(L"Loop playback or selected region", L"L");
+        case ButtonId::AutoPlay:
+            return tip(L"Autoplay audio sample when selected", L"A");
         case ButtonId::Snap:
             return tip(L"Snap selection to non-silent audio bounds & zero crossings", L"Z");
         case ButtonId::SpecToggle:
@@ -6402,6 +6434,7 @@ void WaveformWindow::DrawSettingsPopover(const LayoutMetrics& layout) {
         const wchar_t* themeStr = (settings_.themeMode == 1) ? L"Dark" : (settings_.themeMode == 2 ? L"Light" : L"Auto");
         drawRow(SettingsHitId::ToggleTooltips,      std::wstring(settings_.showTooltips ? L"[✓] " : L"[  ] ") + L"Show button tooltips");
         drawRow(SettingsHitId::ToggleShortcutHints, std::wstring(settings_.showShortcutHints ? L"[✓] " : L"[  ] ") + L"Show shortcut hints");
+        drawRow(SettingsHitId::ToggleAutoPlay,      std::wstring(settings_.autoPlayOnSelect ? L"[✓] " : L"[  ] ") + L"Autoplay sample on select");
         drawRow(SettingsHitId::ToggleDefaultSnap,   std::wstring(settings_.snapZeroCrossing ? L"[✓] " : L"[  ] ") + L"Default audio & zero-cross snap");
         drawRow(SettingsHitId::ToggleDragFades,     std::wstring(settings_.microFadesOnDrag ? L"[✓] " : L"[  ] ") + L"Micro-fades on Drag -> Live");
         drawRow(SettingsHitId::ToggleLoudnessMatch, std::wstring(settings_.loudnessMatchEnabled ? L"[✓] " : L"[  ] ") + L"Loudness match (-14 LUFS)");
