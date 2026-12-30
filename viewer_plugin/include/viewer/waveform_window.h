@@ -393,6 +393,9 @@ private:
     void SyncPlayerRegion() noexcept;
     void SyncAuditionGain() noexcept;
     void RefreshLoudnessStats();
+    [[nodiscard]] bool IsClipHoldActive() const noexcept {
+        return (loudnessStats_.clipped && !clipHoldDismissed_) || player_.HasOutputClipped();
+    }
     void ResetViewRange() noexcept;
     void ZoomAroundDipX(float dipX, double zoomFactor) noexcept;
     void PanByDipDelta(float dipDeltaX) noexcept;
@@ -532,6 +535,7 @@ private:
     std::wstring statusMessage_;
     std::shared_ptr<const ableton_core::AudioBuffer> audioBuffer_;
     ableton_core::BufferLoudnessStats loudnessStats_{};
+    bool clipHoldDismissed_ = false;
     std::shared_ptr<const ableton_core::AlsProjectInfo> alsInfo_;
     float alsScrollDip_ = 0.0f;
     float alsMaxScrollDip_ = 0.0f;

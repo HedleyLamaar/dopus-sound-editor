@@ -392,6 +392,8 @@ void WaveformWindow::SyncAuditionGain() noexcept {
 }
 
 void WaveformWindow::RefreshLoudnessStats() {
+    clipHoldDismissed_ = false;
+    player_.ClearClipHold();
     if (!audioBuffer_) {
         loudnessStats_ = {};
         return;
@@ -411,6 +413,7 @@ void WaveformWindow::LoadFileAsync(std::wstring_view filePath) {
 
     audioBuffer_.reset();
     loudnessStats_ = {};
+    clipHoldDismissed_ = false;
     InvalidateSpectrogram();
     alsInfo_.reset();
     alsScrollDip_ = 0.0f;
@@ -523,6 +526,7 @@ void WaveformWindow::Clear() {
 
     audioBuffer_.reset();
     loudnessStats_ = {};
+    clipHoldDismissed_ = false;
     InvalidateSpectrogram();
     alsInfo_.reset();
     alsScrollDip_ = 0.0f;
@@ -597,6 +601,8 @@ void WaveformWindow::ApplyPendingLoadResult() {
     }
 
     viewMode_ = delivery->mode;
+    clipHoldDismissed_ = false;
+    player_.ClearClipHold();
     if (delivery->mode == ViewMode::AlsProject) {
         audioBuffer_.reset();
         loudnessStats_ = {};
@@ -1809,6 +1815,11 @@ void WaveformWindow::ExecuteButtonAction(ButtonId id, bool shiftHeld, bool right
 
     if (id == ButtonId::ClipBadge) {
         player_.ClearClipHold();
+        clipHoldDismissed_ = true;
+        if (hoveredButton_ == ButtonId::ClipBadge) {
+            hoveredButton_ = ButtonId::None;
+        }
+        HideTooltip();
         ShowToast(L"Cleared clip-hold indicator", false);
         return;
     }
@@ -3476,7 +3487,7 @@ WaveformWindow::LayoutMetrics WaveformWindow::ComputeLayout() const {
     });
     rightEdge = settingsLeft - 5.0f;
 
-    const bool clipActive = ready && (loudnessStats_.clipped || player_.HasOutputClipped());
+    const bool clipActive = ready && IsClipHoldActive();
     if (clipActive && rightEdge - 38.0f >= kPad + 56.0f) {
         m.buttons.push_back(ToolbarButton{
             ButtonId::ClipBadge,
@@ -4623,7 +4634,7 @@ void WaveformWindow::DrawBottomFooterAndInfoCard(const LayoutMetrics& layout) {
     const std::wstring chLabel = (buf.channels == 1)
         ? L"Mono"
         : (buf.channels == 2 ? L"Stereo" : std::format(L"{} ch", buf.channels));
-    const bool isClipping = loudnessStats_.clipped || player_.HasOutputClipped();
+    const bool isClipping = IsClipHoldActive();
 
     // Right-aligned inline summary directly left of [A-][A+] / [INFO ▲/▼]
     if (layout.infoSummaryRect.right - layout.infoSummaryRect.left >= 90.0f) {
