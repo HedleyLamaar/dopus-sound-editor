@@ -263,6 +263,146 @@ uint64_t SnapToZeroCrossing(
     return minAbsFrame;
 }
 
+bool SnapSelectionToAudioBounds(
+    const AudioBuffer& buf,
+    uint64_t& startFrame,
+    uint64_t& endFrame,
+    float thresholdDbfs,
+    uint32_t zeroCrossRadiusFrames) noexcept {
+    if (buf.frameCount < 2 || buf.channels == 0) {
+        return false;
+    }
+
+    const uint64_t lo = std::min(startFrame, endFrame);
+    const uint64_t hi = std::min<uint64_t>(std::max(startFrame, endFrame), buf.frameCount);
+    if (hi <= lo + 8) {
+        return false;
+    }
+
+    float maxPeak = 0.0f;
+    for (uint64_t f = lo; f < hi; ++f) {
+        const size_t base = static_cast<size_t>(f * buf.channels);
+        for (uint32_t ch = 0; ch < buf.channels; ++ch) {
+            maxPeak = std::max(maxPeak, std::fabs(buf.samples[base + ch]));
+        }
+    }
+    if (maxPeak <= 1e-6f) {
+        return false;
+    }
+
+    const float thresholdLin = std::pow(10.0f, std::clamp(thresholdDbfs, -84.0f, -6.0f) / 20.0f);
+    const float effectiveThresh = (maxPeak >= thresholdLin) ? thresholdLin : (maxPeak * 0.1f);
+
+    uint64_t firstActive = hi;
+    for (uint64_t f = lo; f < hi; ++f) {
+        const size_t base = static_cast<size_t>(f * buf.channels);
+        bool active = false;
+        for (uint32_t ch = 0; ch < buf.channels; ++ch) {
+            if (std::fabs(buf.samples[base + ch]) >= effectiveThresh) {
+                active = true;
+                break;
+            }
+        }
+        if (active) {
+            firstActive = f;
+            break;
+        }
+    }
+    if (firstActive >= hi) {
+        return false;
+    }
+
+    uint64_t lastActive = firstActive;
+    for (uint64_t f = hi; f > firstActive; --f) {
+        const uint64_t idx = f - 1;
+        const size_t base = static_cast<size_t>(idx * buf.channels);
+        bool active = false;
+        for (uint32_t ch = 0; ch < buf.channels; ++ch) {
+            if (std::fabs(buf.samples[base + ch]) >= effectiveThresh) {
+                active = true;
+                break;
+            }
+        }
+        if (active) {
+            lastActive = idx;
+            break;
+        }
+    }
+    if (lastActive < firstActive) {
+        return false;
+    }
+
+    // Start edge: walk backward from onset if leading silence was trimmed so attack stays intact.
+    uint64_t snappedStart = lo;
+    if (firstActive > lo) {
+        const uint64_t minWalk = (firstActive > zeroCrossRadiusFrames)
+            ? std::max<uint64_t>(lo, firstActive - zeroCrossRadiusFrames)
+            : lo;
+        bool found = false;
+        for (uint64_t f = firstActive; f > minWalk; --f) {
+            const float prev = MonoSampleAt(buf, f - 1);
+            const float curr = MonoSampleAt(buf, f);
+            if (std::fabs(prev) <= 1e-6f) {
+                snappedStart = f - 1;
+                found = true;
+                break;
+            }
+            if ((prev <= 0.0f && curr >= 0.0f) || (prev >= 0.0f && curr <= 0.0f)) {
+                snappedStart = (std::fabs(prev) <= std::fabs(curr)) ? (f - 1) : f;
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            snappedStart = std::clamp(
+                SnapToZeroCrossing(buf, firstActive, zeroCrossRadiusFrames),
+                lo,
+                lastActive);
+        }
+    } else {
+        snappedStart = SnapToZeroCrossing(buf, lo, zeroCrossRadiusFrames);
+    }
+
+    // End edge: walk forward from release tail if trailing silence was trimmed so tail stays intact.
+    uint64_t snappedEnd = hi;
+    if (lastActive + 1 < hi) {
+        const uint64_t maxWalk = std::min<uint64_t>(hi - 1, lastActive + zeroCrossRadiusFrames);
+        bool found = false;
+        for (uint64_t f = lastActive + 1; f <= maxWalk; ++f) {
+            const float prev = MonoSampleAt(buf, f - 1);
+            const float curr = MonoSampleAt(buf, f);
+            if (std::fabs(curr) <= 1e-6f) {
+                snappedEnd = std::min<uint64_t>(hi, f + 1);
+                found = true;
+                break;
+            }
+            if ((prev <= 0.0f && curr >= 0.0f) || (prev >= 0.0f && curr <= 0.0f)) {
+                const uint64_t cross = (std::fabs(prev) <= std::fabs(curr)) ? (f - 1) : f;
+                snappedEnd = std::min<uint64_t>(hi, cross + 1);
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            snappedEnd = std::min<uint64_t>(
+                hi,
+                SnapToZeroCrossing(buf, lastActive, zeroCrossRadiusFrames) + 1);
+        }
+    } else if (hi < buf.frameCount) {
+        snappedEnd = SnapToZeroCrossing(buf, hi, zeroCrossRadiusFrames);
+    } else {
+        snappedEnd = hi;
+    }
+
+    if (snappedEnd <= snappedStart + 8) {
+        return false;
+    }
+
+    startFrame = snappedStart;
+    endFrame = snappedEnd;
+    return true;
+}
+
 DspResult DspTrimToSelection(
     const AudioBuffer& buf,
     uint64_t startFrame,

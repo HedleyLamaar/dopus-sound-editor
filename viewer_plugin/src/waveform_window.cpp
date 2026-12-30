@@ -1919,7 +1919,25 @@ void WaveformWindow::ExecuteButtonAction(ButtonId id, bool shiftHeld, bool right
 
         case ButtonId::Snap:
             snapToZeroCrossing_ = !snapToZeroCrossing_;
-            ShowToast(snapToZeroCrossing_ ? L"Zero-crossing snap: ON" : L"Zero-crossing snap: OFF", false);
+            if (snapToZeroCrossing_ && HasSelection() && audioBuffer_) {
+                uint64_t snappedA = selStartFrame_;
+                uint64_t snappedB = selEndFrame_;
+                if (ableton_core::SnapSelectionToAudioBounds(
+                        *audioBuffer_,
+                        snappedA,
+                        snappedB,
+                        settings_.stripSilenceThresholdDbfs,
+                        256)) {
+                    selStartFrame_ = snappedA;
+                    selEndFrame_ = snappedB;
+                    SyncPlayerRegion();
+                    player_.SeekToFrame(selStartFrame_);
+                }
+            }
+            if (hwnd_ != nullptr) {
+                ::InvalidateRect(hwnd_, nullptr, FALSE);
+            }
+            ShowToast(snapToZeroCrossing_ ? L"Audio & zero-crossing snap: ON" : L"Snap: OFF", false);
             break;
 
         case ButtonId::SpecToggle: {
@@ -2555,6 +2573,20 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             } else if (pointerMode_ == PointerMode::Selecting ||
                        pointerMode_ == PointerMode::DraggingSelStart ||
                        pointerMode_ == PointerMode::DraggingSelEnd) {
+                if (HasSelection() && snapToZeroCrossing_ && audioBuffer_) {
+                    uint64_t snappedA = selStartFrame_;
+                    uint64_t snappedB = selEndFrame_;
+                    if (ableton_core::SnapSelectionToAudioBounds(
+                            *audioBuffer_,
+                            snappedA,
+                            snappedB,
+                            settings_.stripSilenceThresholdDbfs,
+                            256)) {
+                        selStartFrame_ = snappedA;
+                        selEndFrame_ = snappedB;
+                        SyncPlayerRegion();
+                    }
+                }
                 if (HasSelection()) {
                     player_.SeekToFrame(selStartFrame_);
                     if (settings_.showTooltips) {
@@ -3776,7 +3808,7 @@ WaveformWindow::LayoutMetrics WaveformWindow::ComputeLayout() const {
     r1Items.push_back({ButtonId::Play, 52.0f, player_.IsPlaying() ? L"PAUSE" : L"PLAY",
                        player_.IsPlaying() ? L"Pause" : L"Play", L"Space", player_.IsPlaying(), ready, false});
     r1Items.push_back({ButtonId::Loop, 44.0f, L"LOOP", L"Loop", L"L", player_.IsLoopEnabled(), ready, false});
-    r1Items.push_back({ButtonId::Snap, 44.0f, L"SNAP", L"Zero-Cross Snap", L"Z", snapToZeroCrossing_, ready, false});
+    r1Items.push_back({ButtonId::Snap, 44.0f, L"SNAP", L"Audio & Zero-Cross Snap", L"Z", snapToZeroCrossing_, ready, false});
     r1Items.push_back({ButtonId::DragToLive, 86.0f, L"DRAG -> LIVE", L"Drag -> Ableton Live 12", L"", false, ready, true});
     r1Items.push_back({ButtonId::SpecToggle, 48.0f, specLabel, std::wstring(L"View: ") + specLabel, L"", settings_.specDisplayMode != 0, ready, false});
     r1Items.push_back({ButtonId::PitchBadge, 42.0f, pitchLabel, std::format(L"Pitch: {}  (L+/R-)", pitchLabel), L"", pitchInt != 0, ready, false});
@@ -6223,7 +6255,7 @@ std::wstring WaveformWindow::GetTooltipTextForButton(ButtonId id) const {
         case ButtonId::Loop:
             return tip(L"Loop playback or selected region", L"L");
         case ButtonId::Snap:
-            return tip(L"Snap selection & markers to zero crossings", L"Z");
+            return tip(L"Snap selection to non-silent audio bounds & zero crossings", L"Z");
         case ButtonId::SpecToggle:
             return L"Cycle view: Waveform / Overlay / Spectrogram heatmap";
         case ButtonId::PitchBadge:
@@ -6370,7 +6402,7 @@ void WaveformWindow::DrawSettingsPopover(const LayoutMetrics& layout) {
         const wchar_t* themeStr = (settings_.themeMode == 1) ? L"Dark" : (settings_.themeMode == 2 ? L"Light" : L"Auto");
         drawRow(SettingsHitId::ToggleTooltips,      std::wstring(settings_.showTooltips ? L"[✓] " : L"[  ] ") + L"Show button tooltips");
         drawRow(SettingsHitId::ToggleShortcutHints, std::wstring(settings_.showShortcutHints ? L"[✓] " : L"[  ] ") + L"Show shortcut hints");
-        drawRow(SettingsHitId::ToggleDefaultSnap,   std::wstring(settings_.snapZeroCrossing ? L"[✓] " : L"[  ] ") + L"Default zero-crossing snap");
+        drawRow(SettingsHitId::ToggleDefaultSnap,   std::wstring(settings_.snapZeroCrossing ? L"[✓] " : L"[  ] ") + L"Default audio & zero-cross snap");
         drawRow(SettingsHitId::ToggleDragFades,     std::wstring(settings_.microFadesOnDrag ? L"[✓] " : L"[  ] ") + L"Micro-fades on Drag -> Live");
         drawRow(SettingsHitId::ToggleLoudnessMatch, std::wstring(settings_.loudnessMatchEnabled ? L"[✓] " : L"[  ] ") + L"Loudness match (-14 LUFS)");
         drawRow(SettingsHitId::ToggleAutoSaveTags,  std::wstring(settings_.autoSaveBpmKeyMetadata ? L"[✓] " : L"[  ] ") + L"Auto-save BPM/Key to file tags");

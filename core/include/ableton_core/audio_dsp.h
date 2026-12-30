@@ -31,6 +31,18 @@ struct SplitStereoResult {
     uint64_t targetFrame,
     uint32_t searchRadiusFrames = 256) noexcept;
 
+// Shrinks [startFrame, endFrame) inward past leading/trailing silence below
+// thresholdDbfs to tight non-silent audio bounds, then aligns both edges to
+// clean zero-crossings (walking outward from the audio edge to preserve attack
+// transients and release tails). Returns false if the range has no audible
+// signal or snapping would collapse the range.
+[[nodiscard]] bool SnapSelectionToAudioBounds(
+    const AudioBuffer& buf,
+    uint64_t& startFrame,
+    uint64_t& endFrame,
+    float thresholdDbfs = -48.0f,
+    uint32_t zeroCrossRadiusFrames = 256) noexcept;
+
 // Crops audio to [startFrame, endFrame).
 [[nodiscard]] DspResult DspTrimToSelection(
     const AudioBuffer& buf,
