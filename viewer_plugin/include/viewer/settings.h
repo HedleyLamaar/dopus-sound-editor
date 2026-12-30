@@ -5,6 +5,7 @@
 #include <shlobj.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cwchar>
 #include <format>
@@ -21,6 +22,9 @@ struct ViewerSettings {
     bool loudnessMatchEnabled = false;
     bool autoSaveBpmKeyMetadata = false;
     bool infoBoxOpen = true;                // Info card defaults open when active; collapsible from bottom-right footer
+    bool mixerBoxOpen = false;              // Mixer card defaults collapsed on first run; collapsible from bottom-left footer
+    float mixerVolume = 1.0f;               // 0.0f .. 1.0f (-inf .. 0.0 dB, quadratic perceptual taper)
+    float mixerPan = 0.0f;                  // -1.0f .. +1.0f (50L .. C .. 50R)
     bool convertLoadAfter = false;          // Load converted file in viewer after conversion completes
     float normalizeTargetDbfs = -0.1f;      // -0.1f, -1.0f, -3.0f, or -6.0f
     float stripSilenceThresholdDbfs = -48.0f; // -60, -48, -36, -24
@@ -76,6 +80,13 @@ struct ViewerSettings {
         loudnessMatchEnabled = ::GetPrivateProfileIntW(L"Viewer", L"LoudnessMatchEnabled", 0, path.c_str()) != 0;
         autoSaveBpmKeyMetadata = ::GetPrivateProfileIntW(L"Viewer", L"AutoSaveBpmKeyMetadata", 0, path.c_str()) != 0;
         infoBoxOpen = ::GetPrivateProfileIntW(L"Viewer", L"InfoBoxOpen", 1, path.c_str()) != 0;
+        mixerBoxOpen = ::GetPrivateProfileIntW(L"Viewer", L"MixerBoxOpen", 0, path.c_str()) != 0;
+        const int mixerVolPermille = static_cast<int>(
+            ::GetPrivateProfileIntW(L"Viewer", L"MixerVolumePermille", 1000, path.c_str()));
+        mixerVolume = std::clamp(static_cast<float>(mixerVolPermille) / 1000.0f, 0.0f, 1.0f);
+        const int mixerPanPermille = static_cast<int>(
+            ::GetPrivateProfileIntW(L"Viewer", L"MixerPanPermille", 0, path.c_str()));
+        mixerPan = std::clamp(static_cast<float>(mixerPanPermille) / 1000.0f, -1.0f, 1.0f);
         convertLoadAfter = ::GetPrivateProfileIntW(L"Viewer", L"ConvertLoadAfter", 0, path.c_str()) != 0;
 
         const int normTenths = static_cast<int>(
@@ -144,6 +155,9 @@ struct ViewerSettings {
         writeInt(L"LoudnessMatchEnabled", loudnessMatchEnabled ? 1 : 0);
         writeInt(L"AutoSaveBpmKeyMetadata", autoSaveBpmKeyMetadata ? 1 : 0);
         writeInt(L"InfoBoxOpen", infoBoxOpen ? 1 : 0);
+        writeInt(L"MixerBoxOpen", mixerBoxOpen ? 1 : 0);
+        writeInt(L"MixerVolumePermille", static_cast<int>(std::lround(std::clamp(mixerVolume, 0.0f, 1.0f) * 1000.0f)));
+        writeInt(L"MixerPanPermille", static_cast<int>(std::lround(std::clamp(mixerPan, -1.0f, 1.0f) * 1000.0f)));
         writeInt(L"ConvertLoadAfter", convertLoadAfter ? 1 : 0);
         writeInt(L"NormalizeTargetTenthsDb", static_cast<int>(normalizeTargetDbfs * 10.0f));
         writeInt(L"StripSilenceThresholdDb", static_cast<int>(stripSilenceThresholdDbfs));

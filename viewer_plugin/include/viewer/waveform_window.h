@@ -111,6 +111,7 @@ private:
         Row1Overflow,
         Row2Overflow,
         Settings,
+        MixerBadge,
         InfoBadge,
         UpdateBanner,
         AlsOpenLive,
@@ -225,8 +226,41 @@ private:
         DraggingSelStart,
         DraggingSelEnd,
         DraggingMarker,
+        DraggingMixerVolume,
+        DraggingMixerPan,
+        LoopingMarkerSegment,
+        PendingDragMarkerSegmentToLive,
         PendingDragToLive,
         Panning
+    };
+
+    enum class MixerHitId {
+        None,
+        VolumeSlider,
+        PanSlider,
+        Reset
+    };
+
+    struct MixerHitZone {
+        MixerHitId id = MixerHitId::None;
+        D2D1_RECT_F rect{};
+    };
+
+    struct MarkerSegment {
+        int segmentIndex = -1;
+        uint64_t startFrame = 0;
+        uint64_t endFrame = 0;
+        std::wstring label;
+        bool valid = false;
+    };
+
+    struct MarkerHoldLoopState {
+        bool active = false;
+        bool wasLoopEnabled = false;
+        uint64_t prevPlayhead = 0;
+        uint64_t segStart = 0;
+        uint64_t segEnd = 0;
+        int segIndex = -1;
     };
 
     struct ToolbarButton {
@@ -291,7 +325,10 @@ private:
         D2D1_RECT_F timeTextRect{};
         D2D1_RECT_F toastTextRect{};
         D2D1_RECT_F rulerRect{};
+        D2D1_RECT_F markerBarRect{};
+        bool hasMarkerBar = false;
         D2D1_RECT_F canvasRect{};
+        D2D1_RECT_F mixerBadgeRect{};
         D2D1_RECT_F infoBadgeRect{};
         D2D1_RECT_F infoSummaryRect{};
         D2D1_RECT_F infoFontDecRect{};
@@ -332,6 +369,14 @@ private:
     [[nodiscard]] D2D1_RECT_F ComputeSettingsPopoverRect(const LayoutMetrics& layout) const noexcept;
     [[nodiscard]] std::vector<SettingsHitZone> BuildSettingsHitZones(const D2D1_RECT_F& popRect) const;
     [[nodiscard]] SettingsHitId HitTestSettings(float dipX, float dipY, const D2D1_RECT_F& popRect) const;
+    [[nodiscard]] D2D1_RECT_F ComputeMixerCardRect(const LayoutMetrics& layout) const noexcept;
+    [[nodiscard]] std::vector<MixerHitZone> BuildMixerHitZones(
+        const D2D1_RECT_F& cardRect,
+        D2D1_RECT_F& outVolTrack,
+        D2D1_RECT_F& outPanTrack) const;
+    [[nodiscard]] MixerHitId HitTestMixer(float dipX, float dipY, const D2D1_RECT_F& cardRect) const;
+    void UpdateMixerVolumeFromDipX(float dipX, const D2D1_RECT_F& cardRect) noexcept;
+    void UpdateMixerPanFromDipX(float dipX, const D2D1_RECT_F& cardRect) noexcept;
     [[nodiscard]] D2D1_RECT_F ComputeMarkerFlagRect(size_t markerIdx, const LayoutMetrics& layout) const noexcept;
     [[nodiscard]] int HitTestMarker(float dipX, float dipY, const LayoutMetrics& layout) const noexcept;
     [[nodiscard]] std::wstring FormatActiveTimecode() const;
@@ -364,6 +409,10 @@ private:
     void MoveMarker(size_t idx, uint64_t newFrame, bool applySnap);
     void JumpToMarker(bool next);
     bool SelectAndLoopMarkerSegmentAtFrame(uint64_t frame);
+    [[nodiscard]] MarkerSegment ComputeMarkerSegmentAtFrame(uint64_t frame) const noexcept;
+    void BeginMarkerSegmentHoldLoop(const MarkerSegment& seg);
+    void UpdateMarkerSegmentHoldLoop(const MarkerSegment& seg);
+    void EndMarkerSegmentHoldLoop() noexcept;
     void BeginInlineMarkerRename(size_t idx);
     void CommitInlineMarkerRename(bool cancel);
     void PerformExportSlicesFromMarkers();
@@ -382,6 +431,11 @@ private:
     void PerformSaveAtomic();
     void PerformSplitStereo();
     void BeginDragSelectionToAbleton();
+    void BeginDragRangeToAbleton(
+        uint64_t startFrame,
+        uint64_t endFrame,
+        std::wstring_view tagSuffix,
+        std::wstring_view toastLabel);
     void ShowToast(std::wstring message, bool isError = false);
     void ResetTooltipTimer(ButtonId hovered);
     void HideTooltip() noexcept;
@@ -408,10 +462,12 @@ private:
     void DrawWaveform(const LayoutMetrics& layout);
     void DrawMarkers(const LayoutMetrics& layout);
     void DrawBottomFooterAndInfoCard(const LayoutMetrics& layout);
+    void DrawMixerCard(const LayoutMetrics& layout);
     void DrawCenterMessage(const D2D1_RECT_F& rect, std::wstring_view text, bool isError);
     void DrawAlsXRayView();
     void DrawTooltipOverlay(const LayoutMetrics& layout);
     void DrawSelectionTooltipOverlay(const LayoutMetrics& layout);
+    void DrawMarkerSegmentTooltipOverlay(const LayoutMetrics& layout);
     void DrawSettingsPopover(const LayoutMetrics& layout);
     void DrawConvertOverlay(const LayoutMetrics& layout);
     void CloseOverflowMenu() noexcept;
@@ -501,19 +557,31 @@ private:
     int hoveredMarkerIdx_ = -1;
     int draggingMarkerIdx_ = -1;
     bool markerDragDirty_ = false;
+    int hoveredMarkerSegIdx_ = -1;
+    uint64_t hoveredMarkerSegStart_ = 0;
+    uint64_t hoveredMarkerSegEnd_ = 0;
+    MarkerHoldLoopState markerHoldLoop_{};
+    bool pendingDragSegValid_ = false;
+    uint64_t pendingDragSegStart_ = 0;
+    uint64_t pendingDragSegEnd_ = 0;
+    std::wstring pendingDragSegLabel_;
 
-    // Pointer, tooltip, info popup & settings popover state
+    // Pointer, tooltip, info popup, mixer card & settings popover state
     ViewerSettings settings_{};
     bool settingsOpen_ = false;
     SettingsTab settingsTab_ = SettingsTab::General;
     OverflowMenuKind openOverflowMenu_ = OverflowMenuKind::None;
     ButtonId hoveredOverflowItem_ = ButtonId::None;
+    bool mixerPopupOpen_ = false;
+    MixerHitId hoveredMixerItem_ = MixerHitId::None;
     bool infoPopupOpen_ = false;
     SettingsHitId hoveredSettingsItem_ = SettingsHitId::None;
     bool tooltipVisible_ = false;
     ButtonId tooltipButton_ = ButtonId::None;
     bool hoveringSelection_ = false;
     bool selectionTooltipVisible_ = false;
+    bool hoveringMarkerSegment_ = false;
+    bool markerSegmentTooltipVisible_ = false;
     D2D1_POINT_2F cursorPosDip_{0.0f, 0.0f};
     std::array<COLORREF, 16> customPalette_{};
 

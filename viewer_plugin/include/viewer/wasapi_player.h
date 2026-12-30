@@ -45,6 +45,10 @@ public:
     void SetGain(float linearGain) noexcept;
     [[nodiscard]] float GetGain() const noexcept;
 
+    // Stereo balance / pan in [-1.0, +1.0] (-1 = hard left, 0 = center, +1 = hard right).
+    void SetPan(float pan) noexcept;
+    [[nodiscard]] float GetPan() const noexcept;
+
     // Varispeed pitch transposition in semitones [-12.0, +12.0] (0 = native pitch/speed).
     void SetPitchSemitones(float semitones) noexcept;
     [[nodiscard]] float GetPitchSemitones() const noexcept;
@@ -76,6 +80,7 @@ private:
     std::atomic<uint64_t> regionStartFrame_{0};
     std::atomic<uint64_t> regionEndFrame_{0};
     std::atomic<float> gain_{1.0f};
+    std::atomic<float> pan_{0.0f};
     std::atomic<float> pitchSemitones_{0.0f};
     std::atomic<bool> outputClipped_{false};
     std::atomic<bool> seekRequested_{false};

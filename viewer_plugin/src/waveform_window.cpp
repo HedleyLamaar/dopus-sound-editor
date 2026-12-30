@@ -33,7 +33,46 @@ constexpr wchar_t kRenamePropOldProc[] = L"DOpusAbletonOldEditProc";
 constexpr float kEdgeHitDip = 6.0f;
 constexpr float kMarkerHitDip = 5.0f;
 constexpr float kBottomFooterHeightDip = 24.0f;
+constexpr float kMarkerBarHeightDip = 22.0f;
 constexpr size_t kMaxUndoDepth = 16;
+
+std::wstring FormatMixerVolumeDb(float volNorm) {
+    const float v = std::clamp(volNorm, 0.0f, 1.0f);
+    if (v <= 0.001f) {
+        return L"-∞ dB";
+    }
+    const double gain = static_cast<double>(v) * static_cast<double>(v);
+    const double db = 20.0 * std::log10(gain);
+    if (db > -0.05) {
+        return L"0.0 dB";
+    }
+    return std::format(L"{:.1f} dB", db);
+}
+
+std::wstring FormatMixerPan(float pan) {
+    const float p = std::clamp(pan, -1.0f, 1.0f);
+    const int steps = static_cast<int>(std::lround(std::fabs(p) * 50.0f));
+    if (steps == 0) {
+        return L"C";
+    }
+    return std::format(L"{}{}", steps, (p < 0.0f) ? L"L" : L"R");
+}
+
+void ComputeMixerSliderTracks(
+    const D2D1_RECT_F& cardRect,
+    D2D1_RECT_F& outVolTrack,
+    D2D1_RECT_F& outPanTrack) noexcept {
+    constexpr float kPadX = 10.0f;
+    constexpr float kLabelW = 32.0f;
+    constexpr float kValueW = 50.0f;
+    constexpr float kTrackHalfH = 2.5f;
+    const float trackLeft = cardRect.left + kPadX + kLabelW;
+    const float trackRight = std::max(trackLeft + 24.0f, cardRect.right - kPadX - kValueW - 6.0f);
+    const float volCenterY = cardRect.top + 46.0f;
+    const float panCenterY = cardRect.top + 74.0f;
+    outVolTrack = D2D1::RectF(trackLeft, volCenterY - kTrackHalfH, trackRight, volCenterY + kTrackHalfH);
+    outPanTrack = D2D1::RectF(trackLeft, panCenterY - kTrackHalfH, trackRight, panCenterY + kTrackHalfH);
+}
 
 constexpr std::array<uint32_t, 4> kPrimaryColorPresets = {0x4EA1D3u, 0xFF764Du, 0x3ECF8Eu, 0xA78BFAu};
 constexpr std::array<uint32_t, 4> kSecondaryColorPresets = {0x88CCF1u, 0xF5B942u, 0x86EFACu, 0xF472B6u};
@@ -198,7 +237,9 @@ WaveformWindow::WaveformWindow(CreateKey, bool compactPreviewMode, CustomMessage
       hostDarkHint_(IsSystemDarkModeEnabled()) {
     settings_.Load();
     snapToZeroCrossing_ = settings_.snapZeroCrossing;
+    mixerPopupOpen_ = settings_.mixerBoxOpen;
     infoPopupOpen_ = settings_.infoBoxOpen;
+    SyncAuditionGain();
     if (!settings_.latestKnownVersion.empty() &&
         IsRemoteVersionNewer(
             settings_.latestKnownVersion,
@@ -229,6 +270,7 @@ WaveformWindow::~WaveformWindow() {
     CancelActiveUpdateCheck();
     CancelActiveConvert();
     CancelActiveLoad();
+    EndMarkerSegmentHoldLoop();
     player_.Stop();
     DiscardDeviceResources();
 }
@@ -325,23 +367,28 @@ void WaveformWindow::EnsureSpectrogramBitmap() {
 }
 
 void WaveformWindow::SyncAuditionGain() noexcept {
-    if (!settings_.loudnessMatchEnabled || !audioBuffer_) {
-        player_.SetGain(1.0f);
-        return;
+    const float volNorm = std::clamp(settings_.mixerVolume, 0.0f, 1.0f);
+    const double mixerGain = (volNorm <= 0.001f)
+        ? 0.0
+        : static_cast<double>(volNorm) * static_cast<double>(volNorm);
+
+    double matchGain = 1.0;
+    if (settings_.loudnessMatchEnabled && audioBuffer_) {
+        // Target -14.0 LUFS with safe peak headroom ceiling (-0.5 dBFS) so quiet/spiky samples never clip.
+        const double lufs = loudnessStats_.integratedLufs;
+        if (lufs > -65.0 && std::isfinite(lufs)) {
+            const double desiredDb = std::clamp(-14.0 - lufs, -24.0, 12.0);
+            matchGain = std::pow(10.0, desiredDb / 20.0);
+            if (audioBuffer_->peakLinear > 1e-5f) {
+                const double maxSafe = 0.944 / static_cast<double>(audioBuffer_->peakLinear); // ~ -0.5 dBFS
+                matchGain = std::min(matchGain, maxSafe);
+            }
+            matchGain = std::clamp(matchGain, 0.05, 4.0);
+        }
     }
-    // Target -14.0 LUFS with safe peak headroom ceiling (-0.5 dBFS) so quiet/spiky samples never clip.
-    const double lufs = loudnessStats_.integratedLufs;
-    if (lufs <= -65.0 || !std::isfinite(lufs)) {
-        player_.SetGain(1.0f);
-        return;
-    }
-    const double desiredDb = std::clamp(-14.0 - lufs, -24.0, 12.0);
-    double safeGain = std::pow(10.0, desiredDb / 20.0);
-    if (audioBuffer_->peakLinear > 1e-5f) {
-        const double maxSafe = 0.944 / static_cast<double>(audioBuffer_->peakLinear); // ~ -0.5 dBFS
-        safeGain = std::min(safeGain, maxSafe);
-    }
-    player_.SetGain(static_cast<float>(std::clamp(safeGain, 0.05, 4.0)));
+
+    player_.SetGain(static_cast<float>(std::clamp(matchGain * mixerGain, 0.0, 4.0)));
+    player_.SetPan(std::clamp(settings_.mixerPan, -1.0f, 1.0f));
 }
 
 void WaveformWindow::RefreshLoudnessStats() {
@@ -356,6 +403,7 @@ void WaveformWindow::RefreshLoudnessStats() {
 void WaveformWindow::LoadFileAsync(std::wstring_view filePath) {
     CommitInlineMarkerRename(true);
     CancelActiveLoad();
+    EndMarkerSegmentHoldLoop();
     player_.Stop();
     player_.SetBuffer(nullptr);
     player_.ClearClipHold();
@@ -377,6 +425,17 @@ void WaveformWindow::LoadFileAsync(std::wstring_view filePath) {
     hoveredMarkerIdx_ = -1;
     draggingMarkerIdx_ = -1;
     markerDragDirty_ = false;
+    hoveredMarkerSegIdx_ = -1;
+    hoveredMarkerSegStart_ = 0;
+    hoveredMarkerSegEnd_ = 0;
+    hoveringMarkerSegment_ = false;
+    markerSegmentTooltipVisible_ = false;
+    pendingDragSegValid_ = false;
+    pendingDragSegStart_ = 0;
+    pendingDragSegEnd_ = 0;
+    pendingDragSegLabel_.clear();
+    hoveredMixerItem_ = MixerHitId::None;
+    mixerPopupOpen_ = settings_.mixerBoxOpen;
     infoPopupOpen_ = settings_.infoBoxOpen;
     toastMessage_.clear();
 
@@ -456,6 +515,7 @@ void WaveformWindow::LoadFileAsync(std::wstring_view filePath) {
 void WaveformWindow::Clear() {
     CommitInlineMarkerRename(true);
     CancelActiveLoad();
+    EndMarkerSegmentHoldLoop();
     player_.Stop();
     player_.SetBuffer(nullptr);
     player_.ClearClipHold();
@@ -477,6 +537,17 @@ void WaveformWindow::Clear() {
     hoveredMarkerIdx_ = -1;
     draggingMarkerIdx_ = -1;
     markerDragDirty_ = false;
+    hoveredMarkerSegIdx_ = -1;
+    hoveredMarkerSegStart_ = 0;
+    hoveredMarkerSegEnd_ = 0;
+    hoveringMarkerSegment_ = false;
+    markerSegmentTooltipVisible_ = false;
+    pendingDragSegValid_ = false;
+    pendingDragSegStart_ = 0;
+    pendingDragSegEnd_ = 0;
+    pendingDragSegLabel_.clear();
+    hoveredMixerItem_ = MixerHitId::None;
+    mixerPopupOpen_ = settings_.mixerBoxOpen;
     infoPopupOpen_ = settings_.infoBoxOpen;
     convertOpen_ = false;
     hoveredConvertItem_ = ConvertHitId::None;
@@ -886,6 +957,105 @@ bool WaveformWindow::SelectAndLoopMarkerSegmentAtFrame(uint64_t frame) {
     return true;
 }
 
+WaveformWindow::MarkerSegment WaveformWindow::ComputeMarkerSegmentAtFrame(uint64_t frame) const noexcept {
+    MarkerSegment seg{};
+    if (!audioBuffer_ || audioBuffer_->markers.empty() || audioBuffer_->frameCount < 16) {
+        return seg;
+    }
+
+    const uint64_t totalFrames = audioBuffer_->frameCount;
+    uint64_t segStart = 0;
+    uint64_t segEnd = totalFrames;
+    int segIndex = 0;
+    std::wstring segLabel = L"start";
+
+    for (size_t i = 0; i < audioBuffer_->markers.size(); ++i) {
+        const auto& m = audioBuffer_->markers[i];
+        const uint64_t mf = std::min<uint64_t>(m.frame, totalFrames);
+        if (mf <= frame) {
+            segStart = mf;
+            segIndex = static_cast<int>(i) + 1;
+            segLabel = m.label.empty() ? (L"seg" + std::to_wstring(segIndex)) : m.label;
+        } else {
+            segEnd = mf;
+            break;
+        }
+    }
+
+    if (segEnd <= segStart + 8) {
+        return {};
+    }
+
+    seg.segmentIndex = segIndex;
+    seg.startFrame = segStart;
+    seg.endFrame = segEnd;
+    seg.label = std::move(segLabel);
+    seg.valid = true;
+    return seg;
+}
+
+void WaveformWindow::BeginMarkerSegmentHoldLoop(const MarkerSegment& seg) {
+    if (!seg.valid) {
+        return;
+    }
+    if (markerHoldLoop_.active) {
+        UpdateMarkerSegmentHoldLoop(seg);
+        return;
+    }
+
+    markerHoldLoop_.active = true;
+    markerHoldLoop_.wasLoopEnabled = player_.IsLoopEnabled();
+    markerHoldLoop_.prevPlayhead = player_.GetPlayheadFrame();
+    markerHoldLoop_.segStart = seg.startFrame;
+    markerHoldLoop_.segEnd = seg.endFrame;
+    markerHoldLoop_.segIndex = seg.segmentIndex;
+
+    player_.SetPlayRegion(seg.startFrame, seg.endFrame);
+    player_.SetLoopEnabled(true);
+    player_.SeekToFrame(seg.startFrame);
+    player_.Play();
+}
+
+void WaveformWindow::UpdateMarkerSegmentHoldLoop(const MarkerSegment& seg) {
+    if (!seg.valid) {
+        return;
+    }
+    if (!markerHoldLoop_.active) {
+        BeginMarkerSegmentHoldLoop(seg);
+        return;
+    }
+    if (seg.segmentIndex == markerHoldLoop_.segIndex &&
+        seg.startFrame == markerHoldLoop_.segStart &&
+        seg.endFrame == markerHoldLoop_.segEnd) {
+        return;
+    }
+
+    markerHoldLoop_.segStart = seg.startFrame;
+    markerHoldLoop_.segEnd = seg.endFrame;
+    markerHoldLoop_.segIndex = seg.segmentIndex;
+
+    player_.SetPlayRegion(seg.startFrame, seg.endFrame);
+    player_.SeekToFrame(seg.startFrame);
+    if (!player_.IsPlaying()) {
+        player_.Play();
+    }
+}
+
+void WaveformWindow::EndMarkerSegmentHoldLoop() noexcept {
+    if (!markerHoldLoop_.active) {
+        return;
+    }
+
+    const bool prevLoop = markerHoldLoop_.wasLoopEnabled;
+    const uint64_t prevPlayhead = markerHoldLoop_.prevPlayhead;
+    markerHoldLoop_ = {};
+
+    player_.Stop();
+    player_.SetLoopEnabled(prevLoop);
+    SyncPlayerRegion();
+    player_.SeekToFrame(prevPlayhead);
+}
+
 LRESULT CALLBACK WaveformWindow::RenameEditSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     auto* self = reinterpret_cast<WaveformWindow*>(::GetPropW(hwnd, kRenamePropSelf));
     auto oldProc = reinterpret_cast<WNDPROC>(::GetPropW(hwnd, kRenamePropOldProc));
@@ -919,8 +1089,11 @@ void WaveformWindow::BeginInlineMarkerRename(size_t idx) {
     CommitInlineMarkerRename(false);
 
     const LayoutMetrics layout = ComputeLayout();
+    if (!layout.hasMarkerBar) {
+        return;
+    }
     const D2D1_RECT_F flag = ComputeMarkerFlagRect(idx, layout);
-    const int editX = DipToPx(std::max(layout.rulerRect.left, flag.left));
+    const int editX = DipToPx(std::max(layout.markerBarRect.left, flag.left));
     const int editY = DipToPx(std::max(0.0f, flag.top - 1.0f));
     const int editW = std::max(72, DipToPx(std::max(flag.right - flag.left, 82.0f)));
     const int editH = std::max(18, DipToPx(flag.bottom - flag.top + 2.0f));
@@ -1284,39 +1457,70 @@ void WaveformWindow::PerformSplitStereo() {
     ShowToast(L"Exported _L.wav & _R.wav", false);
 }
 
+void WaveformWindow::BeginDragRangeToAbleton(
+    uint64_t startFrame,
+    uint64_t endFrame,
+    std::wstring_view tagSuffix,
+    std::wstring_view toastLabel) {
+    if (!audioBuffer_ || loadState_ != LoadState::Ready) {
+        return;
+    }
+
+    const bool isSubRange = !(startFrame == 0 && endFrame >= audioBuffer_->frameCount);
+    const bool microFade = isSubRange && settings_.microFadesOnDrag;
+
+    std::wstring err;
+    const std::wstring bouncePath = ableton_core::BounceSelectionToTempWav(
+        *audioBuffer_,
+        startFrame,
+        endFrame,
+        microFade,
+        err,
+        tagSuffix);
+
+    if (bouncePath.empty()) {
+        pendingDragSegValid_ = false;
+        pendingDragSegLabel_.clear();
+        pointerMode_ = PointerMode::None;
+        if (::GetCapture() == hwnd_) {
+            ::ReleaseCapture();
+        }
+        ShowToast(err.empty() ? L"Failed to bounce temp WAV." : err, true);
+        return;
+    }
+
+    // Clear pointer mode before ReleaseCapture so synchronous WM_CAPTURECHANGED stays a no-op.
+    pendingDragSegValid_ = false;
+    pendingDragSegLabel_.clear();
+    pointerMode_ = PointerMode::None;
+    if (::GetCapture() == hwnd_) {
+        ::ReleaseCapture();
+    }
+    if (hwnd_ != nullptr && ::IsWindow(hwnd_)) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+
+    const DragDropOutcome outcome = StartOleFileDragDrop(bouncePath);
+    if (outcome == DragDropOutcome::Dropped) {
+        ShowToast(std::wstring(toastLabel), false);
+    } else if (outcome == DragDropOutcome::Failed) {
+        ShowToast(L"Drag-and-drop failed", true);
+    }
+}
+
 void WaveformWindow::BeginDragSelectionToAbleton() {
     if (!audioBuffer_ || loadState_ != LoadState::Ready) {
         return;
     }
 
-    const uint64_t startF = HasSelection() ? selStartFrame_ : 0;
-    const uint64_t endF = HasSelection() ? selEndFrame_ : audioBuffer_->frameCount;
-    const bool microFade = HasSelection() && settings_.microFadesOnDrag;
-
-    std::wstring err;
-    const std::wstring bouncePath = ableton_core::BounceSelectionToTempWav(
-        *audioBuffer_,
+    const bool hasSel = HasSelection();
+    const uint64_t startF = hasSel ? selStartFrame_ : 0;
+    const uint64_t endF = hasSel ? selEndFrame_ : audioBuffer_->frameCount;
+    BeginDragRangeToAbleton(
         startF,
         endF,
-        microFade,
-        err);
-
-    if (bouncePath.empty()) {
-        ShowToast(err.empty() ? L"Failed to bounce temp WAV." : err, true);
-        return;
-    }
-
-    if (::GetCapture() == hwnd_) {
-        ::ReleaseCapture();
-    }
-    pointerMode_ = PointerMode::None;
-
-    const DragDropOutcome outcome = StartOleFileDragDrop(bouncePath);
-    if (outcome == DragDropOutcome::Dropped) {
-        ShowToast(HasSelection() ? L"Dropped slice (.wav)" : L"Dropped sample (.wav)", false);
-    } else if (outcome == DragDropOutcome::Failed) {
-        ShowToast(L"Drag-and-drop failed", true);
-    }
+        {},
+        hasSel ? L"Dropped slice (.wav)" : L"Dropped sample (.wav)");
 }
 
 void WaveformWindow::ExecuteSettingsItem(SettingsHitId item) {
@@ -1510,13 +1714,16 @@ void WaveformWindow::ExecuteSettingsItem(SettingsHitId item) {
 void WaveformWindow::ResetTooltipTimer(ButtonId hovered) {
     if (!settings_.showTooltips || settingsOpen_ || convertOpen_ ||
         openOverflowMenu_ != OverflowMenuKind::None ||
-        hovered == ButtonId::None || hovered == ButtonId::InfoBadge) {
+        hovered == ButtonId::None || hovered == ButtonId::InfoBadge ||
+        (hovered == ButtonId::MixerBadge && mixerPopupOpen_)) {
         HideTooltip();
         return;
     }
     if (hovered != tooltipButton_) {
         hoveringSelection_ = false;
         selectionTooltipVisible_ = false;
+        hoveringMarkerSegment_ = false;
+        markerSegmentTooltipVisible_ = false;
         tooltipButton_ = hovered;
         tooltipVisible_ = false;
         if (hwnd_ != nullptr && ::IsWindow(hwnd_)) {
@@ -1533,6 +1740,8 @@ void WaveformWindow::HideTooltip() noexcept {
     tooltipVisible_ = false;
     hoveringSelection_ = false;
     selectionTooltipVisible_ = false;
+    hoveringMarkerSegment_ = false;
+    markerSegmentTooltipVisible_ = false;
 }
 
 void WaveformWindow::ExecuteButtonAction(ButtonId id, bool shiftHeld, bool rightClick) {
@@ -1568,6 +1777,18 @@ void WaveformWindow::ExecuteButtonAction(ButtonId id, bool shiftHeld, bool right
         hoveredOverflowItem_ = ButtonId::None;
         settingsOpen_ = !settingsOpen_;
         hoveredSettingsItem_ = SettingsHitId::None;
+        HideTooltip();
+        if (hwnd_ != nullptr) {
+            ::InvalidateRect(hwnd_, nullptr, FALSE);
+        }
+        return;
+    }
+
+    if (id == ButtonId::MixerBadge) {
+        mixerPopupOpen_ = !mixerPopupOpen_;
+        settings_.mixerBoxOpen = mixerPopupOpen_;
+        settings_.Save();
+        hoveredMixerItem_ = MixerHitId::None;
         HideTooltip();
         if (hwnd_ != nullptr) {
             ::InvalidateRect(hwnd_, nullptr, FALSE);
@@ -1780,6 +2001,7 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             CancelActiveConvert();
             CancelActiveLoad();
             player_.SetStateCallback(nullptr);
+            EndMarkerSegmentHoldLoop();
             player_.Stop();
             SyncPlaybackTimer(false);
             ::KillTimer(hwnd_, kToastTimerId);
@@ -1847,6 +2069,9 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                     } else if (hoveringSelection_ && HasSelection()) {
                         selectionTooltipVisible_ = true;
                         ::InvalidateRect(hwnd_, nullptr, FALSE);
+                    } else if (hoveringMarkerSegment_ && hoveredMarkerSegIdx_ >= 0) {
+                        markerSegmentTooltipVisible_ = true;
+                        ::InvalidateRect(hwnd_, nullptr, FALSE);
                     }
                 }
                 return 0;
@@ -1860,7 +2085,9 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             hoveredSettingsItem_ = SettingsHitId::None;
             hoveredConvertItem_ = ConvertHitId::None;
             hoveredOverflowItem_ = ButtonId::None;
+            hoveredMixerItem_ = MixerHitId::None;
             hoveredMarkerIdx_ = -1;
+            hoveredMarkerSegIdx_ = -1;
             HideTooltip();
             ::InvalidateRect(hwnd_, nullptr, FALSE);
             return 0;
@@ -1992,6 +2219,34 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 }
             }
 
+            if (mixerPopupOpen_) {
+                const D2D1_RECT_F mixRect = ComputeMixerCardRect(layout);
+                if (PointInRect(x, y, mixRect)) {
+                    const MixerHitId mHit = HitTestMixer(x, y, mixRect);
+                    if (mHit == MixerHitId::VolumeSlider) {
+                        HideTooltip();
+                        UpdateMixerVolumeFromDipX(x, mixRect);
+                        pointerMode_ = PointerMode::DraggingMixerVolume;
+                        ::SetCapture(hwnd_);
+                        ::InvalidateRect(hwnd_, nullptr, FALSE);
+                    } else if (mHit == MixerHitId::PanSlider) {
+                        HideTooltip();
+                        UpdateMixerPanFromDipX(x, mixRect);
+                        pointerMode_ = PointerMode::DraggingMixerPan;
+                        ::SetCapture(hwnd_);
+                        ::InvalidateRect(hwnd_, nullptr, FALSE);
+                    } else if (mHit == MixerHitId::Reset) {
+                        settings_.mixerVolume = 1.0f;
+                        settings_.mixerPan = 0.0f;
+                        settings_.Save();
+                        SyncAuditionGain();
+                        ShowToast(L"Mixer reset (0.0 dB, C)", false);
+                        ::InvalidateRect(hwnd_, nullptr, FALSE);
+                    }
+                    return 0;
+                }
+            }
+
             if (loadState_ == LoadState::Ready && audioBuffer_) {
                 if (infoPopupOpen_) {
                     if (layout.infoFontDecRect.right > layout.infoFontDecRect.left &&
@@ -2015,7 +2270,8 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
 
             const ButtonId btn = HitTestButton(x, y, layout);
 
-            if (btn == ButtonId::Settings || btn == ButtonId::InfoBadge || btn == ButtonId::UpdateBanner) {
+            if (btn == ButtonId::Settings || btn == ButtonId::MixerBadge ||
+                btn == ButtonId::InfoBadge || btn == ButtonId::UpdateBanner) {
                 ExecuteButtonAction(btn, shiftHeld);
                 return 0;
             }
@@ -2031,6 +2287,52 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
 
             if (btn != ButtonId::None) {
                 ExecuteButtonAction(btn, shiftHeld);
+                return 0;
+            }
+
+            // Dedicated Marker Bar: Alt+Drag extracts segment to Ableton Live 12;
+            // clicking a marker tag pill selects/drags it; click+hold on any segment momentarily loops it.
+            if (layout.hasMarkerBar && PointInRect(x, y, layout.markerBarRect) &&
+                loadState_ == LoadState::Ready && audioBuffer_) {
+                if (altHeld) {
+                    const uint64_t frame = DipXToFrame(x, layout.canvasRect);
+                    const MarkerSegment seg = ComputeMarkerSegmentAtFrame(frame);
+                    if (seg.valid) {
+                        HideTooltip();
+                        pendingDragSegValid_ = true;
+                        pendingDragSegStart_ = seg.startFrame;
+                        pendingDragSegEnd_ = seg.endFrame;
+                        pendingDragSegLabel_ = seg.label;
+                        pointerMode_ = PointerMode::PendingDragMarkerSegmentToLive;
+                        dragAnchorPx_ = POINT{pxX, pxY};
+                        ::SetCapture(hwnd_);
+                        ::InvalidateRect(hwnd_, nullptr, FALSE);
+                    }
+                    return 0;
+                }
+
+                const int markerHit = HitTestMarker(x, y, layout);
+                if (markerHit >= 0) {
+                    selectedMarkerIdx_ = markerHit;
+                    draggingMarkerIdx_ = markerHit;
+                    markerDragDirty_ = false;
+                    PushUndoSnapshot();
+                    player_.SeekToFrame(audioBuffer_->markers[static_cast<size_t>(markerHit)].frame);
+                    pointerMode_ = PointerMode::DraggingMarker;
+                    ::SetCapture(hwnd_);
+                    ::InvalidateRect(hwnd_, nullptr, FALSE);
+                    return 0;
+                }
+
+                const uint64_t frame = DipXToFrame(x, layout.canvasRect);
+                const MarkerSegment seg = ComputeMarkerSegmentAtFrame(frame);
+                if (seg.valid) {
+                    HideTooltip();
+                    BeginMarkerSegmentHoldLoop(seg);
+                    pointerMode_ = PointerMode::LoopingMarkerSegment;
+                    ::SetCapture(hwnd_);
+                    ::InvalidateRect(hwnd_, nullptr, FALSE);
+                }
                 return 0;
             }
 
@@ -2118,6 +2420,18 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                     HideTooltip();
                 }
                 ::InvalidateRect(hwnd_, nullptr, FALSE);
+            } else if (pointerMode_ == PointerMode::DraggingMixerVolume ||
+                       pointerMode_ == PointerMode::DraggingMixerPan) {
+                settings_.Save();
+                ::InvalidateRect(hwnd_, nullptr, FALSE);
+            } else if (pointerMode_ == PointerMode::LoopingMarkerSegment) {
+                EndMarkerSegmentHoldLoop();
+                ::InvalidateRect(hwnd_, nullptr, FALSE);
+            } else if (pointerMode_ == PointerMode::PendingDragMarkerSegmentToLive) {
+                pendingDragSegValid_ = false;
+                pendingDragSegLabel_.clear();
+                ShowToast(L"Alt+Drag a marker bar segment onto Ableton Live 12", false);
+                ::InvalidateRect(hwnd_, nullptr, FALSE);
             } else if (pointerMode_ == PointerMode::PendingDragToLive) {
                 ShowToast(L"Hold & drag 'DRAG -> LIVE' onto Ableton Live 12", false);
             }
@@ -2125,6 +2439,36 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             pointerMode_ = PointerMode::None;
             if (::GetCapture() == hwnd_) {
                 ::ReleaseCapture();
+            }
+            return 0;
+        }
+
+        case WM_CAPTURECHANGED: {
+            if (reinterpret_cast<HWND>(lParam) == hwnd_) {
+                return 0;
+            }
+            if (pointerMode_ == PointerMode::LoopingMarkerSegment) {
+                EndMarkerSegmentHoldLoop();
+            } else if (pointerMode_ == PointerMode::DraggingMixerVolume ||
+                       pointerMode_ == PointerMode::DraggingMixerPan) {
+                settings_.Save();
+            } else if (pointerMode_ == PointerMode::DraggingMarker && loadState_ == LoadState::Ready) {
+                if (markerDragDirty_) {
+                    if (ableton_core::IsWavExtension(currentPath_)) {
+                        hasUnsavedEdits_ = true;
+                    }
+                    PersistMarkersToCache();
+                } else if (!undoStack_.empty()) {
+                    undoStack_.pop_back();
+                }
+                draggingMarkerIdx_ = -1;
+                markerDragDirty_ = false;
+            }
+            pendingDragSegValid_ = false;
+            pendingDragSegLabel_.clear();
+            pointerMode_ = PointerMode::None;
+            if (hwnd_ != nullptr && ::IsWindow(hwnd_)) {
+                ::InvalidateRect(hwnd_, nullptr, FALSE);
             }
             return 0;
         }
@@ -2153,6 +2497,26 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                     return 0;
                 }
             }
+            if (mixerPopupOpen_ && !convertOpen_ && !settingsOpen_) {
+                const D2D1_RECT_F mixRect = ComputeMixerCardRect(layout);
+                if (PointInRect(x, y, mixRect)) {
+                    const MixerHitId mHit = HitTestMixer(x, y, mixRect);
+                    if (mHit == MixerHitId::VolumeSlider) {
+                        settings_.mixerVolume = 1.0f;
+                        settings_.Save();
+                        SyncAuditionGain();
+                        ShowToast(L"Mixer volume reset (0.0 dB)", false);
+                        ::InvalidateRect(hwnd_, nullptr, FALSE);
+                    } else if (mHit == MixerHitId::PanSlider) {
+                        settings_.mixerPan = 0.0f;
+                        settings_.Save();
+                        SyncAuditionGain();
+                        ShowToast(L"Mixer pan reset (C)", false);
+                        ::InvalidateRect(hwnd_, nullptr, FALSE);
+                    }
+                    return 0;
+                }
+            }
             const ButtonId rBtn = HitTestButton(x, y, layout);
             // Right-click NORM button normalizes to -3.0 dBFS as a quick shortcut.
             if (rBtn == ButtonId::DspNormalize) {
@@ -2176,23 +2540,54 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         }
 
         case WM_LBUTTONDBLCLK: {
+            const float x = PxToDip(GET_X_LPARAM(lParam));
+            const float y = PxToDip(GET_Y_LPARAM(lParam));
+            if (viewMode_ == ViewMode::Audio && !convertOpen_ && mixerPopupOpen_) {
+                const LayoutMetrics mixLayout = ComputeLayout();
+                const D2D1_RECT_F mixRect = ComputeMixerCardRect(mixLayout);
+                if (PointInRect(x, y, mixRect)) {
+                    const MixerHitId mHit = HitTestMixer(x, y, mixRect);
+                    if (mHit == MixerHitId::VolumeSlider) {
+                        settings_.mixerVolume = 1.0f;
+                        settings_.Save();
+                        SyncAuditionGain();
+                        ShowToast(L"Mixer volume reset (0.0 dB)", false);
+                        ::InvalidateRect(hwnd_, nullptr, FALSE);
+                    } else if (mHit == MixerHitId::PanSlider) {
+                        settings_.mixerPan = 0.0f;
+                        settings_.Save();
+                        SyncAuditionGain();
+                        ShowToast(L"Mixer pan reset (C)", false);
+                        ::InvalidateRect(hwnd_, nullptr, FALSE);
+                    }
+                    return 0;
+                }
+            }
+
             if (viewMode_ == ViewMode::AlsProject || loadState_ != LoadState::Ready || !audioBuffer_ || convertOpen_) {
                 return 0;
             }
-            const float x = PxToDip(GET_X_LPARAM(lParam));
-            const float y = PxToDip(GET_Y_LPARAM(lParam));
             const LayoutMetrics layout = ComputeLayout();
             const bool ctrlHeld = (wParam & MK_CONTROL) != 0;
 
-            // Double-click a marker flag pill -> inline rename!
+            // Double-click timeline ruler -> reset zoom to full sample.
             if (PointInRect(x, y, layout.rulerRect)) {
+                ResetViewRange();
+                ::InvalidateRect(hwnd_, nullptr, FALSE);
+                return 0;
+            }
+
+            // Double-click in Marker Bar: pill -> inline rename, empty segment -> latch & loop segment.
+            if (layout.hasMarkerBar && PointInRect(x, y, layout.markerBarRect)) {
                 const int markerHit = HitTestMarker(x, y, layout);
                 if (markerHit >= 0) {
                     BeginInlineMarkerRename(static_cast<size_t>(markerHit));
                     return 0;
                 }
-                ResetViewRange();
-                ::InvalidateRect(hwnd_, nullptr, FALSE);
+                const uint64_t frame = DipXToFrame(x, layout.canvasRect);
+                if (SelectAndLoopMarkerSegmentAtFrame(frame)) {
+                    ::InvalidateRect(hwnd_, nullptr, FALSE);
+                }
                 return 0;
             }
 
@@ -2319,6 +2714,51 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 return 0;
             }
 
+            if (pointerMode_ == PointerMode::DraggingMixerVolume) {
+                HideTooltip();
+                const D2D1_RECT_F mixRect = ComputeMixerCardRect(layout);
+                UpdateMixerVolumeFromDipX(x, mixRect);
+                ::SetCursor(::LoadCursorW(nullptr, IDC_HAND));
+                ::InvalidateRect(hwnd_, nullptr, FALSE);
+                return 0;
+            }
+
+            if (pointerMode_ == PointerMode::DraggingMixerPan) {
+                HideTooltip();
+                const D2D1_RECT_F mixRect = ComputeMixerCardRect(layout);
+                UpdateMixerPanFromDipX(x, mixRect);
+                ::SetCursor(::LoadCursorW(nullptr, IDC_HAND));
+                ::InvalidateRect(hwnd_, nullptr, FALSE);
+                return 0;
+            }
+
+            if (pointerMode_ == PointerMode::PendingDragMarkerSegmentToLive) {
+                HideTooltip();
+                const int dx = std::abs(pxX - dragAnchorPx_.x);
+                const int dy = std::abs(pxY - dragAnchorPx_.y);
+                const int dragThreshX = ::GetSystemMetrics(SM_CXDRAG);
+                const int dragThreshY = ::GetSystemMetrics(SM_CYDRAG);
+                if ((dx >= dragThreshX || dy >= dragThreshY) && pendingDragSegValid_) {
+                    const uint64_t segStart = pendingDragSegStart_;
+                    const uint64_t segEnd = pendingDragSegEnd_;
+                    const std::wstring segLabel = pendingDragSegLabel_;
+                    BeginDragRangeToAbleton(segStart, segEnd, segLabel, L"Dropped marker segment (.wav)");
+                }
+                return 0;
+            }
+
+            if (pointerMode_ == PointerMode::LoopingMarkerSegment && loadState_ == LoadState::Ready && audioBuffer_) {
+                HideTooltip();
+                const uint64_t curFrame = DipXToFrame(x, layout.canvasRect);
+                const MarkerSegment seg = ComputeMarkerSegmentAtFrame(curFrame);
+                if (seg.valid) {
+                    UpdateMarkerSegmentHoldLoop(seg);
+                    ::InvalidateRect(hwnd_, nullptr, FALSE);
+                }
+                ::SetCursor(::LoadCursorW(nullptr, IDC_HAND));
+                return 0;
+            }
+
             if (pointerMode_ == PointerMode::PendingSelectOrSeek) {
                 const int dx = std::abs(pxX - dragAnchorPx_.x);
                 if (dx >= 4) {
@@ -2392,11 +2832,91 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 return 0;
             }
 
+            // Floating Mixer card hover tracking (keeps waveform/marker bar interactive outside card).
+            bool mixHoverChanged = false;
+            if (mixerPopupOpen_) {
+                const D2D1_RECT_F mixRect = ComputeMixerCardRect(layout);
+                if (PointInRect(x, y, mixRect)) {
+                    const MixerHitId mHit = HitTestMixer(x, y, mixRect);
+                    const bool anyChanged = (mHit != hoveredMixerItem_) ||
+                                            (hoveredButton_ != ButtonId::None) ||
+                                            (hoveredMarkerIdx_ != -1) ||
+                                            (hoveredMarkerSegIdx_ != -1);
+                    hoveredMixerItem_ = mHit;
+                    hoveredButton_ = ButtonId::None;
+                    hoveredMarkerIdx_ = -1;
+                    hoveredMarkerSegIdx_ = -1;
+                    HideTooltip();
+                    ::SetCursor(::LoadCursorW(nullptr, mHit != MixerHitId::None ? IDC_HAND : IDC_ARROW));
+                    if (anyChanged) {
+                        ::InvalidateRect(hwnd_, nullptr, FALSE);
+                    }
+                    return 0;
+                }
+                if (hoveredMixerItem_ != MixerHitId::None) {
+                    hoveredMixerItem_ = MixerHitId::None;
+                    mixHoverChanged = true;
+                }
+            } else if (hoveredMixerItem_ != MixerHitId::None) {
+                hoveredMixerItem_ = MixerHitId::None;
+                mixHoverChanged = true;
+            }
+
+            // Dedicated Marker Bar segment & tag pill hover tracking
+            if (layout.hasMarkerBar && PointInRect(x, y, layout.markerBarRect) &&
+                loadState_ == LoadState::Ready && audioBuffer_) {
+                const bool altHeld = (::GetKeyState(VK_MENU) & 0x8000) != 0;
+                const int mkrHit = altHeld ? -1 : HitTestMarker(x, y, layout);
+                const bool mkrChanged = (mkrHit != hoveredMarkerIdx_);
+                hoveredMarkerIdx_ = mkrHit;
+
+                const uint64_t frame = DipXToFrame(x, layout.canvasRect);
+                const MarkerSegment seg = ComputeMarkerSegmentAtFrame(frame);
+                const int newSegIdx = (mkrHit < 0 && seg.valid) ? seg.segmentIndex : -1;
+                const uint64_t newSegStart = (newSegIdx >= 0) ? seg.startFrame : 0;
+                const uint64_t newSegEnd = (newSegIdx >= 0) ? seg.endFrame : 0;
+                const bool segChanged = (newSegIdx != hoveredMarkerSegIdx_) ||
+                                        (newSegStart != hoveredMarkerSegStart_) ||
+                                        (newSegEnd != hoveredMarkerSegEnd_);
+                hoveredMarkerSegIdx_ = newSegIdx;
+                hoveredMarkerSegStart_ = newSegStart;
+                hoveredMarkerSegEnd_ = newSegEnd;
+
+                const bool btnChanged = (hoveredButton_ != ButtonId::None);
+                hoveredButton_ = ButtonId::None;
+
+                ::SetCursor(::LoadCursorW(nullptr, (!altHeld && mkrHit >= 0) ? IDC_SIZEWE : IDC_HAND));
+
+                if (settings_.showTooltips && !settingsOpen_ && !convertOpen_ &&
+                    openOverflowMenu_ == OverflowMenuKind::None && mkrHit < 0 && seg.valid) {
+                    tooltipButton_ = ButtonId::None;
+                    tooltipVisible_ = false;
+                    hoveringSelection_ = false;
+                    selectionTooltipVisible_ = false;
+                    const bool wasHoveringSeg = hoveringMarkerSegment_;
+                    hoveringMarkerSegment_ = true;
+                    if (!wasHoveringSeg && hwnd_ != nullptr && ::IsWindow(hwnd_)) {
+                        ::SetTimer(hwnd_, kTooltipTimerId, 420, nullptr);
+                    }
+                } else {
+                    HideTooltip();
+                }
+
+                if (segChanged || mkrChanged || btnChanged || mixHoverChanged || markerSegmentTooltipVisible_) {
+                    ::InvalidateRect(hwnd_, nullptr, FALSE);
+                }
+                return 0;
+            }
+
+            const bool segWasHovered = (hoveredMarkerSegIdx_ != -1);
+            hoveredMarkerSegIdx_ = -1;
+
             // Update hovered marker state and cursor shape for selection edges / markers
             const int hoveredMkr = (loadState_ == LoadState::Ready && audioBuffer_)
                 ? HitTestMarker(x, y, layout)
                 : -1;
-            if (hoveredMkr != hoveredMarkerIdx_) {
+            const bool mkrHoverChanged = (hoveredMkr != hoveredMarkerIdx_);
+            if (mkrHoverChanged || segWasHovered || mixHoverChanged) {
                 hoveredMarkerIdx_ = hoveredMkr;
                 ::InvalidateRect(hwnd_, nullptr, FALSE);
             }
@@ -2438,6 +2958,8 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 hoveredButton_ = ButtonId::None;
                 tooltipButton_ = ButtonId::None;
                 tooltipVisible_ = false;
+                hoveringMarkerSegment_ = false;
+                markerSegmentTooltipVisible_ = false;
                 const bool wasHoveringSel = hoveringSelection_;
                 hoveringSelection_ = true;
                 if (selectionTooltipVisible_ || wasHoveringBtn) {
@@ -2446,9 +2968,11 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                     ::SetTimer(hwnd_, kTooltipTimerId, 420, nullptr);
                 }
             } else {
-                const bool needsRepaint = (hoveredButton_ != ButtonId::None) || selectionTooltipVisible_;
+                const bool needsRepaint = (hoveredButton_ != ButtonId::None) || selectionTooltipVisible_ ||
+                                          markerSegmentTooltipVisible_ || segWasHovered || mixHoverChanged;
                 hoveredButton_ = ButtonId::None;
-                if (tooltipButton_ != ButtonId::None || tooltipVisible_ || hoveringSelection_ || selectionTooltipVisible_) {
+                if (tooltipButton_ != ButtonId::None || tooltipVisible_ || hoveringSelection_ ||
+                    selectionTooltipVisible_ || hoveringMarkerSegment_ || markerSegmentTooltipVisible_) {
                     HideTooltip();
                 }
                 if (needsRepaint) {
@@ -2459,10 +2983,40 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         }
 
         case WM_MOUSEWHEEL: {
-            if (loadState_ != LoadState::Ready || convertOpen_) {
+            if (convertOpen_) {
                 return 0;
             }
             const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+            POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            ::ScreenToClient(hwnd_, &pt);
+            const float dipX = PxToDip(pt.x);
+            const float dipY = PxToDip(pt.y);
+
+            if (viewMode_ == ViewMode::Audio && mixerPopupOpen_) {
+                const LayoutMetrics mixLayout = ComputeLayout();
+                const D2D1_RECT_F mixRect = ComputeMixerCardRect(mixLayout);
+                if (PointInRect(dipX, dipY, mixRect)) {
+                    const MixerHitId mHit = HitTestMixer(dipX, dipY, mixRect);
+                    if (mHit == MixerHitId::VolumeSlider) {
+                        const float next = std::clamp(settings_.mixerVolume + (delta > 0 ? 0.05f : -0.05f), 0.0f, 1.0f);
+                        settings_.mixerVolume = (next <= 0.005f) ? 0.0f : (next >= 0.995f ? 1.0f : next);
+                        settings_.Save();
+                        SyncAuditionGain();
+                        ::InvalidateRect(hwnd_, nullptr, FALSE);
+                    } else if (mHit == MixerHitId::PanSlider) {
+                        const float next = std::clamp(settings_.mixerPan + (delta > 0 ? 0.04f : -0.04f), -1.0f, 1.0f);
+                        settings_.mixerPan = (std::fabs(next) < 0.03f) ? 0.0f : next;
+                        settings_.Save();
+                        SyncAuditionGain();
+                        ::InvalidateRect(hwnd_, nullptr, FALSE);
+                    }
+                    return 0;
+                }
+            }
+
+            if (loadState_ != LoadState::Ready) {
+                return 0;
+            }
             if (viewMode_ == ViewMode::AlsProject) {
                 alsScrollDip_ = std::clamp(alsScrollDip_ - static_cast<float>(delta) * 0.35f, 0.0f, alsMaxScrollDip_);
                 ::InvalidateRect(hwnd_, nullptr, FALSE);
@@ -2470,11 +3024,6 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             }
 
             const bool shiftHeld = (GET_KEYSTATE_WPARAM(wParam) & MK_SHIFT) != 0;
-
-            POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
-            ::ScreenToClient(hwnd_, &pt);
-            const float dipX = PxToDip(pt.x);
-            const float dipY = PxToDip(pt.y);
             const LayoutMetrics layout = ComputeLayout();
 
             // Mouse wheel while hovering PitchBadge (toolbar or overflow menu) adjusts varispeed pitch ±1 semitone.
@@ -2587,7 +3136,13 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                     }
                     return 0;
                 case VK_ESCAPE:
-                    if (openOverflowMenu_ != OverflowMenuKind::None) {
+                    if (markerHoldLoop_.active) {
+                        EndMarkerSegmentHoldLoop();
+                        pointerMode_ = PointerMode::None;
+                        if (::GetCapture() == hwnd_) {
+                            ::ReleaseCapture();
+                        }
+                    } else if (openOverflowMenu_ != OverflowMenuKind::None) {
                         CloseOverflowMenu();
                     } else if (settingsOpen_) {
                         settingsOpen_ = false;
@@ -2623,6 +3178,14 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 }
                 default:
                     break;
+            }
+            break;
+        }
+
+        case WM_SYSKEYDOWN:
+        case WM_SYSKEYUP: {
+            if (wParam == VK_MENU && hoveredMarkerSegIdx_ >= 0) {
+                ::InvalidateRect(hwnd_, nullptr, FALSE);
             }
             break;
         }
@@ -3142,15 +3705,25 @@ WaveformWindow::LayoutMetrics WaveformWindow::ComputeLayout() const {
         m.toastTextRect = D2D1::RectF(dx + 6.0f, row1H, toastRightEdge, row1H + row2H);
     }
 
-    // Bottom footer bar (always right-aligned info summary + expandable arrow pill)
-    const float footerTop = std::max(row1H + row2H + kPad + kRulerH + 16.0f, h - kBottomFooterHeightDip);
+    // Bottom footer bar (bottom-left MIXER toggle + right-aligned info summary & INFO pill)
+    const float markerBarH = hasMarkers ? kMarkerBarHeightDip : 0.0f;
+    const float footerTop = std::max(row1H + row2H + kPad + kRulerH + markerBarH + 16.0f, h - kBottomFooterHeightDip);
     m.bottomBarRect = D2D1::RectF(0.0f, footerTop, w, std::max(footerTop + 1.0f, h));
 
     const float contentTop = row1H + row2H + kPad;
-    const float contentBottom = std::max(contentTop + kRulerH + 16.0f, footerTop - 6.0f);
+    const float contentBottom = std::max(contentTop + kRulerH + markerBarH + 16.0f, footerTop - 6.0f);
+    const float boxRight = std::max(kPad + 1.0f, w - kPad);
 
-    m.rulerRect = D2D1::RectF(kPad, contentTop, std::max(kPad + 1.0f, w - kPad), contentTop + kRulerH);
-    m.canvasRect = D2D1::RectF(kPad, m.rulerRect.bottom, std::max(kPad + 1.0f, w - kPad), contentBottom);
+    m.rulerRect = D2D1::RectF(kPad, contentTop, boxRight, contentTop + kRulerH);
+    if (hasMarkers) {
+        m.hasMarkerBar = true;
+        m.markerBarRect = D2D1::RectF(kPad, m.rulerRect.bottom, boxRight, m.rulerRect.bottom + markerBarH);
+        m.canvasRect = D2D1::RectF(kPad, m.markerBarRect.bottom, boxRight, contentBottom);
+    } else {
+        m.hasMarkerBar = false;
+        m.markerBarRect = D2D1::RectF(0.0f, 0.0f, 0.0f, 0.0f);
+        m.canvasRect = D2D1::RectF(kPad, m.rulerRect.bottom, boxRight, contentBottom);
+    }
 
     if (ready && !timeFitsTopRow && !activeTimeStr.empty()) {
         m.timeInCanvasBottomRight = true;
@@ -3188,21 +3761,41 @@ WaveformWindow::LayoutMetrics WaveformWindow::ComputeLayout() const {
         });
     }
 
+    // Bottom-left MIXER toggle pill (always available in Audio mode, even before loading a sample)
+    constexpr float kMixerBadgeW = 66.0f;
+    constexpr float kBadgeH = 18.0f;
+    const float badgeTop = m.bottomBarRect.top + std::max(1.0f, (kBottomFooterHeightDip - kBadgeH) * 0.5f);
+    const float badgeBottom = badgeTop + kBadgeH;
+    m.mixerBadgeRect = D2D1::RectF(
+        m.canvasRect.left,
+        badgeTop,
+        std::min(m.canvasRect.right, m.canvasRect.left + kMixerBadgeW),
+        badgeBottom);
+    m.buttons.push_back(ToolbarButton{
+        ButtonId::MixerBadge,
+        m.mixerBadgeRect,
+        mixerPopupOpen_ ? L"MIXER ▾" : L"MIXER ▴",
+        mixerPopupOpen_,
+        true,
+        false,
+        false,
+        false
+    });
+
     if (ready) {
         constexpr float kBadgeW = 58.0f;
-        constexpr float kBadgeH = 18.0f;
         const float badgeRight = m.canvasRect.right;
-        const float badgeTop = m.bottomBarRect.top + std::max(1.0f, (kBottomFooterHeightDip - kBadgeH) * 0.5f);
-        const float badgeBottom = badgeTop + kBadgeH;
+        const float infoLeft = std::min(badgeRight, std::max(m.mixerBadgeRect.right + 4.0f, badgeRight - kBadgeW));
         m.infoBadgeRect = D2D1::RectF(
-            std::max(kPad, badgeRight - kBadgeW),
+            infoLeft,
             badgeTop,
             badgeRight,
             badgeBottom);
 
         float nextRight = m.infoBadgeRect.left - 4.0f;
         constexpr float kSizeBtnW = 24.0f;
-        if (infoPopupOpen_ && nextRight - (kSizeBtnW * 2.0f + 3.0f) >= kPad) {
+        const float summaryLeft = m.mixerBadgeRect.right + 8.0f;
+        if (infoPopupOpen_ && nextRight - (kSizeBtnW * 2.0f + 3.0f) >= summaryLeft) {
             m.infoFontIncRect = D2D1::RectF(nextRight - kSizeBtnW, badgeTop, nextRight, badgeBottom);
             const float decRight = m.infoFontIncRect.left - 3.0f;
             m.infoFontDecRect = D2D1::RectF(decRight - kSizeBtnW, badgeTop, decRight, badgeBottom);
@@ -3211,20 +3804,22 @@ WaveformWindow::LayoutMetrics WaveformWindow::ComputeLayout() const {
             nextRight -= 4.0f;
         }
 
-        if (nextRight - kPad >= 90.0f) {
-            m.infoSummaryRect = D2D1::RectF(kPad, m.bottomBarRect.top, nextRight, m.bottomBarRect.bottom);
+        if (nextRight - summaryLeft >= 90.0f) {
+            m.infoSummaryRect = D2D1::RectF(summaryLeft, m.bottomBarRect.top, nextRight, m.bottomBarRect.bottom);
         }
 
-        m.buttons.push_back(ToolbarButton{
-            ButtonId::InfoBadge,
-            m.infoBadgeRect,
-            infoPopupOpen_ ? L"INFO ▾" : L"INFO ▴",
-            infoPopupOpen_,
-            true,
-            false,
-            false,
-            false
-        });
+        if (m.infoBadgeRect.right > m.infoBadgeRect.left + 8.0f) {
+            m.buttons.push_back(ToolbarButton{
+                ButtonId::InfoBadge,
+                m.infoBadgeRect,
+                infoPopupOpen_ ? L"INFO ▾" : L"INFO ▴",
+                infoPopupOpen_,
+                true,
+                false,
+                false,
+                false
+            });
+        }
     }
 
     return m;
@@ -3238,7 +3833,10 @@ WaveformWindow::ButtonId WaveformWindow::HitTestButton(
         PointInRect(dipX, dipY, layout.updateBannerRect)) {
         return ButtonId::UpdateBanner;
     }
-    // Test InfoBadge first so it takes precedence cleanly inside the footer bar.
+    // Test footer pills first so they take precedence cleanly inside the footer bar.
+    if (layout.mixerBadgeRect.right > layout.mixerBadgeRect.left && PointInRect(dipX, dipY, layout.mixerBadgeRect)) {
+        return ButtonId::MixerBadge;
+    }
     if (layout.infoBadgeRect.right > layout.infoBadgeRect.left && PointInRect(dipX, dipY, layout.infoBadgeRect)) {
         return ButtonId::InfoBadge;
     }
@@ -3251,30 +3849,46 @@ WaveformWindow::ButtonId WaveformWindow::HitTestButton(
 }
 
 D2D1_RECT_F WaveformWindow::ComputeMarkerFlagRect(size_t markerIdx, const LayoutMetrics& layout) const noexcept {
-    if (!audioBuffer_ || markerIdx >= audioBuffer_->markers.size()) {
+    if (!audioBuffer_ || markerIdx >= audioBuffer_->markers.size() || !layout.hasMarkerBar) {
         return D2D1::RectF(0.0f, 0.0f, 0.0f, 0.0f);
     }
     const auto& m = audioBuffer_->markers[markerIdx];
     const float mx = FrameToDipX(m.frame, layout.canvasRect);
-    const float flagW = std::clamp(static_cast<float>(m.label.size()) * 6.8f + 10.0f, 22.0f, 84.0f);
-    return D2D1::RectF(mx, layout.rulerRect.top + 1.0f, mx + flagW, layout.rulerRect.bottom - 1.0f);
+    const float flagW = std::clamp(static_cast<float>(m.label.size()) * 6.4f + 10.0f, 20.0f, 76.0f);
+    float right = mx + flagW;
+    if (markerIdx + 1 < audioBuffer_->markers.size()) {
+        const float nextMx = FrameToDipX(audioBuffer_->markers[markerIdx + 1].frame, layout.canvasRect);
+        right = std::min(right, nextMx - 2.0f);
+    }
+    const float top = layout.markerBarRect.top + 2.0f;
+    const float bottom = layout.markerBarRect.bottom - 2.0f;
+    if (right <= mx + 2.0f) {
+        return D2D1::RectF(mx, top, mx, bottom);
+    }
+    return D2D1::RectF(mx, top, right, bottom);
 }
 
 int WaveformWindow::HitTestMarker(float dipX, float dipY, const LayoutMetrics& layout) const noexcept {
     if (!audioBuffer_ || audioBuffer_->markers.empty()) {
         return -1;
     }
-    // Check flag pills on the ruler first (reverse order so top-most/right-most wins on overlap).
-    for (size_t i = audioBuffer_->markers.size(); i-- > 0;) {
-        const D2D1_RECT_F flag = ComputeMarkerFlagRect(i, layout);
-        if (flag.right < layout.rulerRect.left || flag.left > layout.rulerRect.right) {
-            continue;
+    // Check tag pills inside the dedicated Marker Bar only (do not hit-test vertical stems
+    // inside markerBarRect so clicking just left of a marker cleanly loops the left segment).
+    if (layout.hasMarkerBar && PointInRect(dipX, dipY, layout.markerBarRect)) {
+        for (size_t i = audioBuffer_->markers.size(); i-- > 0;) {
+            const D2D1_RECT_F flag = ComputeMarkerFlagRect(i, layout);
+            if (flag.right <= flag.left ||
+                flag.right < layout.markerBarRect.left ||
+                flag.left > layout.markerBarRect.right) {
+                continue;
+            }
+            if (PointInRect(dipX, dipY, flag)) {
+                return static_cast<int>(i);
+            }
         }
-        if (PointInRect(dipX, dipY, flag)) {
-            return static_cast<int>(i);
-        }
+        return -1;
     }
-    // Then check vertical marker lines inside the waveform canvas.
+    // Check vertical marker lines inside the waveform canvas.
     if (PointInRect(dipX, dipY, layout.canvasRect)) {
         int closestIdx = -1;
         float closestDist = kMarkerHitDip;
@@ -3451,6 +4065,8 @@ void WaveformWindow::Render() {
         DrawTooltipOverlay(layout);
     } else if (selectionTooltipVisible_ && settings_.showTooltips) {
         DrawSelectionTooltipOverlay(layout);
+    } else if (markerSegmentTooltipVisible_ && settings_.showTooltips) {
+        DrawMarkerSegmentTooltipOverlay(layout);
     }
 
     const HRESULT hr = renderTarget_->EndDraw();
@@ -3555,7 +4171,7 @@ void WaveformWindow::DrawToolbarBars(const LayoutMetrics& layout) {
         1.0f);
 
     for (const auto& btn : layout.buttons) {
-        if (btn.id == ButtonId::InfoBadge || btn.id == ButtonId::UpdateBanner) {
+        if (btn.id == ButtonId::MixerBadge || btn.id == ButtonId::InfoBadge || btn.id == ButtonId::UpdateBanner) {
             continue;
         }
         DrawButton(btn);
@@ -3800,15 +4416,99 @@ void WaveformWindow::DrawWaveform(const LayoutMetrics& layout) {
 }
 
 void WaveformWindow::DrawMarkers(const LayoutMetrics& layout) {
-    if (!audioBuffer_ || audioBuffer_->markers.empty()) {
+    if (!audioBuffer_ || audioBuffer_->markers.empty() || !layout.hasMarkerBar) {
         return;
     }
 
-    const D2D1_RECT_F outerClip = D2D1::RectF(
-        layout.rulerRect.left,
-        layout.rulerRect.top,
-        layout.canvasRect.right,
-        layout.canvasRect.bottom);
+    const D2D1_RECT_F& bar = layout.markerBarRect;
+    const D2D1_RECT_F& canvas = layout.canvasRect;
+
+    // Dedicated Marker Bar background & bottom hairline border
+    brush_->SetColor(theme_.dspBarBg);
+    renderTarget_->FillRectangle(bar, brush_.Get());
+
+    renderTarget_->PushAxisAlignedClip(bar, D2D1_ANTIALIAS_MODE_ALIASED);
+
+    // Highlight active hold-loop segment, pending Alt+Drag segment, or hovered segment in the Marker Bar.
+    const bool altHeld = (::GetKeyState(VK_MENU) & 0x8000) != 0;
+    auto fillBarSegment = [&](uint64_t segStart, uint64_t segEnd, const D2D1_COLOR_F& fillCol, bool drawAccentBars) {
+        const float rawL = FrameToDipX(segStart, canvas);
+        const float rawR = FrameToDipX(segEnd, canvas);
+        const float segL = std::max(bar.left, rawL);
+        const float segR = std::min(bar.right, rawR);
+        if (segR <= segL + 0.5f) {
+            return;
+        }
+        brush_->SetColor(fillCol);
+        renderTarget_->FillRectangle(D2D1::RectF(segL, bar.top, segR, bar.bottom), brush_.Get());
+        if (drawAccentBars) {
+            brush_->SetColor(theme_.accent);
+            renderTarget_->FillRectangle(D2D1::RectF(segL, bar.top, segR, bar.top + 2.0f), brush_.Get());
+            renderTarget_->FillRectangle(D2D1::RectF(segL, bar.bottom - 2.0f, segR, bar.bottom), brush_.Get());
+        }
+    };
+
+    if (markerHoldLoop_.active) {
+        D2D1_COLOR_F c = theme_.accent;
+        c.a = 0.42f;
+        fillBarSegment(markerHoldLoop_.segStart, markerHoldLoop_.segEnd, c, true);
+    } else if (pendingDragSegValid_) {
+        D2D1_COLOR_F c = theme_.dragPillBg;
+        c.a = 0.45f;
+        fillBarSegment(pendingDragSegStart_, pendingDragSegEnd_, c, false);
+    } else if (hoveredMarkerSegIdx_ >= 0) {
+        D2D1_COLOR_F c = altHeld ? theme_.dragPillBg : theme_.accent;
+        c.a = altHeld ? 0.40f : 0.18f;
+        fillBarSegment(hoveredMarkerSegStart_, hoveredMarkerSegEnd_, c, false);
+    }
+
+    // Playhead indicator across the Marker Bar
+    const float barPlayX = FrameToDipX(player_.GetPlayheadFrame(), canvas);
+    if (barPlayX >= bar.left - 1.0f && barPlayX <= bar.right + 1.0f) {
+        brush_->SetColor(theme_.playhead);
+        renderTarget_->DrawLine(
+            D2D1::Point2F(barPlayX, bar.top),
+            D2D1::Point2F(barPlayX, bar.bottom),
+            brush_.Get(),
+            1.5f);
+    }
+
+    renderTarget_->PopAxisAlignedClip();
+
+    // Bottom hairline separating Marker Bar from waveform canvas
+    brush_->SetColor(theme_.border);
+    renderTarget_->DrawLine(
+        D2D1::Point2F(bar.left, bar.bottom - 0.5f),
+        D2D1::Point2F(bar.right, bar.bottom - 0.5f),
+        brush_.Get(),
+        1.0f);
+
+    // Subtle canvas segment highlight while hold-looping
+    if (markerHoldLoop_.active) {
+        renderTarget_->PushAxisAlignedClip(canvas, D2D1_ANTIALIAS_MODE_ALIASED);
+        const float rawL = FrameToDipX(markerHoldLoop_.segStart, canvas);
+        const float rawR = FrameToDipX(markerHoldLoop_.segEnd, canvas);
+        const float segL = std::max(canvas.left, rawL);
+        const float segR = std::min(canvas.right, rawR);
+        if (segR > segL + 0.5f) {
+            D2D1_COLOR_F canvasHi = theme_.marker;
+            canvasHi.a = 0.13f;
+            brush_->SetColor(canvasHi);
+            renderTarget_->FillRectangle(D2D1::RectF(segL, canvas.top, segR, canvas.bottom), brush_.Get());
+
+            brush_->SetColor(theme_.accent);
+            if (rawL >= canvas.left && rawL <= canvas.right) {
+                renderTarget_->DrawLine(D2D1::Point2F(rawL, canvas.top), D2D1::Point2F(rawL, canvas.bottom), brush_.Get(), 1.5f);
+            }
+            if (rawR >= canvas.left && rawR <= canvas.right) {
+                renderTarget_->DrawLine(D2D1::Point2F(rawR, canvas.top), D2D1::Point2F(rawR, canvas.bottom), brush_.Get(), 1.5f);
+            }
+        }
+        renderTarget_->PopAxisAlignedClip();
+    }
+
+    // Marker dividers (inside Marker Bar), vertical stems (inside canvas), and clipped tag pills (inside Marker Bar)
+    const D2D1_RECT_F outerClip = D2D1::RectF(bar.left, bar.top, canvas.right, canvas.bottom);
     renderTarget_->PushAxisAlignedClip(outerClip, D2D1_ANTIALIAS_MODE_ALIASED);
 
     const D2D1_COLOR_F labelTextDark = RgbHex(0x161618);
@@ -3816,28 +4516,36 @@ void WaveformWindow::DrawMarkers(const LayoutMetrics& layout) {
 
     for (size_t i = 0; i < audioBuffer_->markers.size(); ++i) {
         const auto& m = audioBuffer_->markers[i];
-        const float mx = FrameToDipX(m.frame, layout.canvasRect);
-        if (mx < layout.canvasRect.left - 80.0f || mx > layout.canvasRect.right + 4.0f) {
+        const float mx = FrameToDipX(m.frame, canvas);
+        if (mx < canvas.left - 80.0f || mx > canvas.right + 4.0f) {
             continue;
         }
 
         const bool isSelected = (static_cast<int>(i) == selectedMarkerIdx_);
         const bool isHovered = (static_cast<int>(i) == hoveredMarkerIdx_);
 
-        // Vertical marker stem across waveform canvas
+        // Vertical divider inside Marker Bar and vertical stem across waveform canvas
         D2D1_COLOR_F stemColor = theme_.marker;
         stemColor.a = (isSelected || isHovered) ? 0.98f : 0.72f;
         brush_->SetColor(stemColor);
-        if (mx >= layout.canvasRect.left && mx <= layout.canvasRect.right) {
+        if (mx >= canvas.left && mx <= canvas.right) {
             renderTarget_->DrawLine(
-                D2D1::Point2F(mx, layout.rulerRect.bottom),
-                D2D1::Point2F(mx, layout.canvasRect.bottom),
+                D2D1::Point2F(mx, bar.top),
+                D2D1::Point2F(mx, bar.bottom),
+                brush_.Get(),
+                isSelected ? 1.75f : 1.0f);
+            renderTarget_->DrawLine(
+                D2D1::Point2F(mx, bar.bottom),
+                D2D1::Point2F(mx, canvas.bottom),
                 brush_.Get(),
                 isSelected ? 1.75f : 1.0f);
         }
 
-        // Ruler flag pill
+        // Tag pill inside Marker Bar
         const D2D1_RECT_F flagRect = ComputeMarkerFlagRect(i, layout);
+        if (flagRect.right <= flagRect.left + 2.0f) {
+            continue;
+        }
         const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(flagRect, 3.0f, 3.0f);
         if (isSelected) {
             brush_->SetColor(theme_.marker);
@@ -3857,12 +4565,14 @@ void WaveformWindow::DrawMarkers(const LayoutMetrics& layout) {
             brush_->SetColor(labelTextDark);
         }
 
+        renderTarget_->PushAxisAlignedClip(flagRect, D2D1_ANTIALIAS_MODE_ALIASED);
         renderTarget_->DrawTextW(
             m.label.c_str(),
             static_cast<UINT32>(m.label.size()),
             smallBtnFormat_.Get(),
             flagRect,
             brush_.Get());
+        renderTarget_->PopAxisAlignedClip();
     }
 
     renderTarget_->PopAxisAlignedClip();
@@ -3879,7 +4589,31 @@ void WaveformWindow::DrawBottomFooterAndInfoCard(const LayoutMetrics& layout) {
         brush_.Get(),
         1.0f);
 
+    // Always draw bottom-left expandable [MIXER ▴] / [MIXER ▾] pill in Audio mode.
+    if (layout.mixerBadgeRect.right > layout.mixerBadgeRect.left) {
+        const bool mixHovered = (hoveredButton_ == ButtonId::MixerBadge);
+        const bool mixModified = (settings_.mixerVolume < 0.995f) || (std::fabs(settings_.mixerPan) > 0.005f);
+        const D2D1_ROUNDED_RECT mixRr = D2D1::RoundedRect(layout.mixerBadgeRect, 3.5f, 3.5f);
+        brush_->SetColor(mixerPopupOpen_ ? theme_.buttonActive : (mixHovered ? theme_.buttonHover : theme_.buttonBg));
+        renderTarget_->FillRoundedRectangle(mixRr, brush_.Get());
+        brush_->SetColor((mixerPopupOpen_ || mixHovered || mixModified) ? theme_.accent : theme_.border);
+        renderTarget_->DrawRoundedRectangle(mixRr, brush_.Get(), 1.0f);
+
+        const wchar_t* mixLabel = mixerPopupOpen_ ? L"MIXER ▾" : L"MIXER ▴";
+        brush_->SetColor(mixerPopupOpen_ ? D2D1::ColorF(D2D1::ColorF::White) : theme_.textPrimary);
+        smallBtnFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        renderTarget_->DrawTextW(
+            mixLabel,
+            static_cast<UINT32>(std::wcslen(mixLabel)),
+            smallBtnFormat_.Get(),
+            layout.mixerBadgeRect,
+            brush_.Get());
+    }
+
     if (loadState_ != LoadState::Ready || !audioBuffer_) {
+        if (mixerPopupOpen_) {
+            DrawMixerCard(layout);
+        }
         return;
     }
 
@@ -3971,6 +4705,9 @@ void WaveformWindow::DrawBottomFooterAndInfoCard(const LayoutMetrics& layout) {
     }
 
     if (!infoPopupOpen_) {
+        if (mixerPopupOpen_) {
+            DrawMixerCard(layout);
+        }
         return;
     }
 
@@ -4088,6 +4825,258 @@ void WaveformWindow::DrawBottomFooterAndInfoCard(const LayoutMetrics& layout) {
             brush_.Get());
     }
 
+    renderTarget_->PopAxisAlignedClip();
+
+    if (mixerPopupOpen_) {
+        DrawMixerCard(layout);
+    }
+}
+
+D2D1_RECT_F WaveformWindow::ComputeMixerCardRect(const LayoutMetrics& layout) const noexcept {
+    constexpr float kTargetW = 236.0f;
+    constexpr float kCardH = 96.0f;
+    const float availW = std::max(120.0f, layout.canvasRect.right - layout.canvasRect.left);
+    const float cardW = std::min(availW, kTargetW);
+    const float left = layout.canvasRect.left;
+    const float right = left + cardW;
+    const float bottom = std::max(layout.rulerRect.top + 40.0f, layout.bottomBarRect.top - 6.0f);
+    const float top = std::max(layout.rulerRect.top + 4.0f, bottom - kCardH);
+    return D2D1::RectF(left, top, right, bottom);
+}
+
+std::vector<WaveformWindow::MixerHitZone> WaveformWindow::BuildMixerHitZones(
+    const D2D1_RECT_F& cardRect,
+    D2D1_RECT_F& outVolTrack,
+    D2D1_RECT_F& outPanTrack) const {
+    std::vector<MixerHitZone> zones;
+    zones.reserve(3);
+
+    constexpr float kPadX = 10.0f;
+    constexpr float kResetW = 46.0f;
+    constexpr float kResetH = 17.0f;
+    const float resetTop = cardRect.top + 7.0f;
+    zones.push_back({
+        MixerHitId::Reset,
+        D2D1::RectF(cardRect.right - kPadX - kResetW, resetTop, cardRect.right - kPadX, resetTop + kResetH)
+    });
+
+    ComputeMixerSliderTracks(cardRect, outVolTrack, outPanTrack);
+    const float volCenterY = 0.5f * (outVolTrack.top + outVolTrack.bottom);
+    const float panCenterY = 0.5f * (outPanTrack.top + outPanTrack.bottom);
+    constexpr float kHitHalfH = 11.0f;
+
+    zones.push_back({
+        MixerHitId::VolumeSlider,
+        D2D1::RectF(outVolTrack.left - 6.0f, volCenterY - kHitHalfH, outVolTrack.right + 6.0f, volCenterY + kHitHalfH)
+    });
+    zones.push_back({
+        MixerHitId::PanSlider,
+        D2D1::RectF(outPanTrack.left - 6.0f, panCenterY - kHitHalfH, outPanTrack.right + 6.0f, panCenterY + kHitHalfH)
+    });
+
+    return zones;
+}
+
+WaveformWindow::MixerHitId WaveformWindow::HitTestMixer(
+    float dipX,
+    float dipY,
+    const D2D1_RECT_F& cardRect) const {
+    if (!PointInRect(dipX, dipY, cardRect)) {
+        return MixerHitId::None;
+    }
+    D2D1_RECT_F volTrack{};
+    D2D1_RECT_F panTrack{};
+    for (const auto& z : BuildMixerHitZones(cardRect, volTrack, panTrack)) {
+        if (PointInRect(dipX, dipY, z.rect)) {
+            return z.id;
+        }
+    }
+    return MixerHitId::None;
+}
+
+void WaveformWindow::UpdateMixerVolumeFromDipX(float dipX, const D2D1_RECT_F& cardRect) noexcept {
+    D2D1_RECT_F volTrack{};
+    D2D1_RECT_F panTrack{};
+    ComputeMixerSliderTracks(cardRect, volTrack, panTrack);
+    const float span = std::max(1.0f, volTrack.right - volTrack.left);
+    const float norm = std::clamp((dipX - volTrack.left) / span, 0.0f, 1.0f);
+    settings_.mixerVolume = (norm <= 0.005f) ? 0.0f : (norm >= 0.995f ? 1.0f : norm);
+    SyncAuditionGain();
+}
+
+void WaveformWindow::UpdateMixerPanFromDipX(float dipX, const D2D1_RECT_F& cardRect) noexcept {
+    D2D1_RECT_F volTrack{};
+    D2D1_RECT_F panTrack{};
+    ComputeMixerSliderTracks(cardRect, volTrack, panTrack);
+    const float span = std::max(1.0f, panTrack.right - panTrack.left);
+    const float norm = std::clamp((dipX - panTrack.left) / span, 0.0f, 1.0f);
+    const float rawPan = norm * 2.0f - 1.0f;
+    // Soft center detent so returning to exact C is effortless.
+    settings_.mixerPan = (std::fabs(rawPan) < 0.03f) ? 0.0f : std::clamp(rawPan, -1.0f, 1.0f);
+    SyncAuditionGain();
+}
+
+void WaveformWindow::DrawMixerCard(const LayoutMetrics& layout) {
+    const D2D1_RECT_F card = ComputeMixerCardRect(layout);
+    const D2D1_ROUNDED_RECT cardRr = D2D1::RoundedRect(card, 6.0f, 6.0f);
+
+    D2D1_COLOR_F cardBg = theme_.toolbarBg;
+    cardBg.a = 0.97f;
+    brush_->SetColor(cardBg);
+    renderTarget_->FillRoundedRectangle(cardRr, brush_.Get());
+    brush_->SetColor(theme_.accent);
+    renderTarget_->DrawRoundedRectangle(cardRr, brush_.Get(), 1.1f);
+
+    D2D1_RECT_F volTrack{};
+    D2D1_RECT_F panTrack{};
+    const auto zones = BuildMixerHitZones(card, volTrack, panTrack);
+    auto findZone = [&zones](MixerHitId id) -> D2D1_RECT_F {
+        for (const auto& z : zones) {
+            if (z.id == id) {
+                return z.rect;
+            }
+        }
+        return D2D1::RectF(0.0f, 0.0f, 0.0f, 0.0f);
+    };
+
+    renderTarget_->PushAxisAlignedClip(card, D2D1_ANTIALIAS_MODE_ALIASED);
+
+    // Header label
+    constexpr wchar_t kTitle[] = L"MIXER";
+    brush_->SetColor(theme_.textPrimary);
+    leftBodyFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    leftBodyFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+    renderTarget_->DrawTextW(
+        kTitle,
+        static_cast<UINT32>(std::wcslen(kTitle)),
+        leftBodyFormat_.Get(),
+        D2D1::RectF(card.left + 10.0f, card.top + 6.0f, card.right - 64.0f, card.top + 25.0f),
+        brush_.Get());
+
+    // [RESET] mini button
+    const D2D1_RECT_F resetRect = findZone(MixerHitId::Reset);
+    const bool resetHovered = (hoveredMixerItem_ == MixerHitId::Reset);
+    const D2D1_ROUNDED_RECT resetRr = D2D1::RoundedRect(resetRect, 3.0f, 3.0f);
+    brush_->SetColor(resetHovered ? theme_.buttonHover : theme_.buttonBg);
+    renderTarget_->FillRoundedRectangle(resetRr, brush_.Get());
+    brush_->SetColor(resetHovered ? theme_.accent : theme_.border);
+    renderTarget_->DrawRoundedRectangle(resetRr, brush_.Get(), 1.0f);
+    constexpr wchar_t kResetLabel[] = L"RESET";
+    brush_->SetColor(theme_.textSecondary);
+    smallBtnFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+    renderTarget_->DrawTextW(
+        kResetLabel,
+        static_cast<UINT32>(std::wcslen(kResetLabel)),
+        smallBtnFormat_.Get(),
+        resetRect,
+        brush_.Get());
+
+    // Header divider
+    brush_->SetColor(theme_.border);
+    renderTarget_->DrawLine(
+        D2D1::Point2F(card.left + 10.0f, card.top + 29.0f),
+        D2D1::Point2F(card.right - 10.0f, card.top + 29.0f),
+        brush_.Get(),
+        1.0f);
+
+    // Volume slider row
+    const float volNorm = std::clamp(settings_.mixerVolume, 0.0f, 1.0f);
+    const float volCy = 0.5f * (volTrack.top + volTrack.bottom);
+    const float volThumbX = volTrack.left + volNorm * (volTrack.right - volTrack.left);
+
+    smallBtnFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+    brush_->SetColor(theme_.textSecondary);
+    renderTarget_->DrawTextW(
+        L"VOL",
+        3,
+        smallBtnFormat_.Get(),
+        D2D1::RectF(card.left + 10.0f, volCy - 10.0f, volTrack.left - 4.0f, volCy + 10.0f),
+        brush_.Get());
+
+    brush_->SetColor(theme_.canvasBg);
+    renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(volTrack, 2.5f, 2.5f), brush_.Get());
+    brush_->SetColor(theme_.border);
+    renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(volTrack, 2.5f, 2.5f), brush_.Get(), 1.0f);
+    if (volThumbX > volTrack.left + 0.5f) {
+        const D2D1_RECT_F volFill = D2D1::RectF(volTrack.left, volTrack.top, volThumbX, volTrack.bottom);
+        brush_->SetColor(theme_.accent);
+        renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(volFill, 2.5f, 2.5f), brush_.Get());
+    }
+    const bool volActive = (hoveredMixerItem_ == MixerHitId::VolumeSlider) ||
+                           (pointerMode_ == PointerMode::DraggingMixerVolume);
+    brush_->SetColor(volActive ? theme_.accent : theme_.textPrimary);
+    renderTarget_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(volThumbX, volCy), volActive ? 6.0f : 5.0f, volActive ? 6.0f : 5.0f), brush_.Get());
+    brush_->SetColor(theme_.toolbarBg);
+    renderTarget_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(volThumbX, volCy), volActive ? 6.0f : 5.0f, volActive ? 6.0f : 5.0f), brush_.Get(), 1.0f);
+
+    const std::wstring volStr = FormatMixerVolumeDb(volNorm);
+    brush_->SetColor(volNorm <= 0.001f ? theme_.clipWarning : theme_.textPrimary);
+    monoTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+    renderTarget_->DrawTextW(
+        volStr.c_str(),
+        static_cast<UINT32>(volStr.size()),
+        monoTextFormat_.Get(),
+        D2D1::RectF(volTrack.right + 4.0f, volCy - 10.0f, card.right - 10.0f, volCy + 10.0f),
+        brush_.Get());
+
+    // Pan slider row
+    const float panVal = std::clamp(settings_.mixerPan, -1.0f, 1.0f);
+    const float panNorm = 0.5f * (panVal + 1.0f);
+    const float panCy = 0.5f * (panTrack.top + panTrack.bottom);
+    const float panMidX = 0.5f * (panTrack.left + panTrack.right);
+    const float panThumbX = panTrack.left + panNorm * (panTrack.right - panTrack.left);
+
+    smallBtnFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+    brush_->SetColor(theme_.textSecondary);
+    renderTarget_->DrawTextW(
+        L"PAN",
+        3,
+        smallBtnFormat_.Get(),
+        D2D1::RectF(card.left + 10.0f, panCy - 10.0f, panTrack.left - 4.0f, panCy + 10.0f),
+        brush_.Get());
+
+    brush_->SetColor(theme_.canvasBg);
+    renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(panTrack, 2.5f, 2.5f), brush_.Get());
+    brush_->SetColor(theme_.border);
+    renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(panTrack, 2.5f, 2.5f), brush_.Get(), 1.0f);
+
+    // Center detent tick
+    brush_->SetColor(theme_.textSecondary);
+    renderTarget_->DrawLine(
+        D2D1::Point2F(panMidX, panTrack.top - 3.0f),
+        D2D1::Point2F(panMidX, panTrack.bottom + 3.0f),
+        brush_.Get(),
+        1.0f);
+
+    if (std::fabs(panThumbX - panMidX) > 0.5f) {
+        const D2D1_RECT_F panFill = D2D1::RectF(
+            std::min(panMidX, panThumbX),
+            panTrack.top,
+            std::max(panMidX, panThumbX),
+            panTrack.bottom);
+        brush_->SetColor(theme_.accent);
+        renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(panFill, 2.0f, 2.0f), brush_.Get());
+    }
+    const bool panActive = (hoveredMixerItem_ == MixerHitId::PanSlider) ||
+                           (pointerMode_ == PointerMode::DraggingMixerPan);
+    brush_->SetColor(panActive ? theme_.accent : theme_.textPrimary);
+    renderTarget_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(panThumbX, panCy), panActive ? 6.0f : 5.0f, panActive ? 6.0f : 5.0f), brush_.Get());
+    brush_->SetColor(theme_.toolbarBg);
+    renderTarget_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(panThumbX, panCy), panActive ? 6.0f : 5.0f, panActive ? 6.0f : 5.0f), brush_.Get(), 1.0f);
+
+    const std::wstring panStr = FormatMixerPan(panVal);
+    brush_->SetColor(theme_.textPrimary);
+    monoTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+    renderTarget_->DrawTextW(
+        panStr.c_str(),
+        static_cast<UINT32>(panStr.size()),
+        monoTextFormat_.Get(),
+        D2D1::RectF(panTrack.right + 4.0f, panCy - 10.0f, card.right - 10.0f, panCy + 10.0f),
+        brush_.Get());
+
+    monoTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+    leftBodyFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+    smallBtnFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
     renderTarget_->PopAxisAlignedClip();
 }
 
@@ -4491,6 +5480,11 @@ std::wstring WaveformWindow::GetTooltipTextForButton(ButtonId id) const {
             return tip(L"Convert / export to WAV, FLAC, AIFF, MP3, or OGG with custom settings", L"Ctrl+Shift+C");
         case ButtonId::Settings:
             return tip(L"Settings: tooltips, auto-tag, UI zoom, DSP, colors & About", L"Ctrl +/-/0");
+        case ButtonId::MixerBadge:
+            return std::format(
+                L"Audition Mixer ({}, {}) — preview only, saved across sessions",
+                FormatMixerVolumeDb(settings_.mixerVolume),
+                FormatMixerPan(settings_.mixerPan));
         case ButtonId::UpdateBanner:
             return std::format(
                 L"Update available (v{}) — click to open GitHub download page",
@@ -4787,7 +5781,10 @@ void WaveformWindow::DrawTooltipOverlay(const LayoutMetrics& layout) {
     if (left + tipW > layout.clientRect.right - 8.0f) {
         left = std::max(8.0f, layout.clientRect.right - 8.0f - tipW);
     }
-    const float top = std::min(anchor.bottom + 5.0f, layout.clientRect.bottom - kTipH - 4.0f);
+    float top = anchor.bottom + 5.0f;
+    if (top + kTipH > layout.clientRect.bottom - 4.0f) {
+        top = std::max(4.0f, anchor.top - kTipH - 5.0f);
+    }
     const D2D1_RECT_F tipRect = D2D1::RectF(left, top, left + tipW, top + kTipH);
     const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(tipRect, 4.0f, 4.0f);
 
@@ -4828,6 +5825,50 @@ void WaveformWindow::DrawSelectionTooltipOverlay(const LayoutMetrics& layout) {
     float top = cursorPosDip_.y + 18.0f;
     if (top + kTipH > layout.clientRect.bottom - 4.0f) {
         top = std::max(4.0f, cursorPosDip_.y - kTipH - 10.0f);
+    }
+
+    const D2D1_RECT_F tipRect = D2D1::RectF(left, top, left + tipW, top + kTipH);
+    const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(tipRect, 4.0f, 4.0f);
+
+    brush_->SetColor(theme_.toolbarBg);
+    renderTarget_->FillRoundedRectangle(rr, brush_.Get());
+    brush_->SetColor(theme_.accent);
+    renderTarget_->DrawRoundedRectangle(rr, brush_.Get(), 1.0f);
+
+    renderTarget_->PushAxisAlignedClip(tipRect, D2D1_ANTIALIAS_MODE_ALIASED);
+    brush_->SetColor(theme_.textPrimary);
+    smallBtnFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+    renderTarget_->DrawTextW(
+        kText,
+        textLen,
+        smallBtnFormat_.Get(),
+        tipRect,
+        brush_.Get());
+    renderTarget_->PopAxisAlignedClip();
+}
+
+void WaveformWindow::DrawMarkerSegmentTooltipOverlay(const LayoutMetrics& layout) {
+    if (!layout.hasMarkerBar || !settings_.showTooltips || hoveredMarkerSegIdx_ < 0) {
+        return;
+    }
+
+    constexpr wchar_t kText[] = L"Hold to loop segment  •  Alt+Drag to Ableton Live 12";
+    const UINT32 textLen = static_cast<UINT32>(std::wcslen(kText));
+    const float maxW = std::max(120.0f, layout.clientRect.right - 16.0f);
+    const float tipW = std::min(maxW, std::max(160.0f, static_cast<float>(textLen) * 6.0f + 18.0f));
+    constexpr float kTipH = 24.0f;
+
+    float left = cursorPosDip_.x + 12.0f;
+    if (left + tipW > layout.clientRect.right - 8.0f) {
+        const float flipped = cursorPosDip_.x - tipW - 10.0f;
+        left = (flipped >= 8.0f)
+            ? flipped
+            : std::max(8.0f, layout.clientRect.right - 8.0f - tipW);
+    }
+
+    float top = layout.markerBarRect.bottom + 5.0f;
+    if (top + kTipH > layout.clientRect.bottom - 4.0f) {
+        top = std::max(4.0f, layout.markerBarRect.top - kTipH - 5.0f);
     }
 
     const D2D1_RECT_F tipRect = D2D1::RectF(left, top, left + tipW, top + kTipH);

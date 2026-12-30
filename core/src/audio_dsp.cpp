@@ -734,7 +734,8 @@ std::wstring BounceSelectionToTempWav(
     uint64_t startFrame,
     uint64_t endFrame,
     bool applyMicroFades,
-    std::wstring& outError) {
+    std::wstring& outError,
+    std::wstring_view tagSuffix) {
     if (buf.frameCount == 0 || buf.channels == 0) {
         outError = L"No audio loaded to bounce.";
         return {};
@@ -752,9 +753,22 @@ std::wstring BounceSelectionToTempWav(
     const uint64_t startMs = (startFrame * 1000ULL) / std::max<uint32_t>(1u, buf.sampleRate);
     const uint64_t endMs = (endFrame * 1000ULL) / std::max<uint32_t>(1u, buf.sampleRate);
 
-    const std::wstring outPath = (startFrame == 0 && endFrame == buf.frameCount)
-        ? std::format(L"{}\\{}_processed.wav", tempDir, stem)
-        : std::format(L"{}\\{}_{}ms-{}ms.wav", tempDir, stem, startMs, endMs);
+    std::wstring cleanTag;
+    if (!tagSuffix.empty()) {
+        cleanTag = SanitizeFileStem(tagSuffix);
+        if (cleanTag.size() > 24) {
+            cleanTag.resize(24);
+        }
+    }
+
+    std::wstring outPath;
+    if (startFrame == 0 && endFrame == buf.frameCount) {
+        outPath = std::format(L"{}\\{}_processed.wav", tempDir, stem);
+    } else if (!cleanTag.empty()) {
+        outPath = std::format(L"{}\\{}_{}_{}ms-{}ms.wav", tempDir, stem, cleanTag, startMs, endMs);
+    } else {
+        outPath = std::format(L"{}\\{}_{}ms-{}ms.wav", tempDir, stem, startMs, endMs);
+    }
 
     if (!SaveAudioWavAtomic(buf, outPath, outError, startFrame, endFrame, applyMicroFades)) {
         return {};

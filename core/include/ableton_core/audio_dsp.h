@@ -110,7 +110,8 @@ struct MarkerSliceExportResult {
     uint64_t startFrame,
     uint64_t endFrame,
     bool applyMicroFades,
-    std::wstring& outError);
+    std::wstring& outError,
+    std::wstring_view tagSuffix = {});
 
 // Removes old temporary bounce files from %TEMP%\DOpusAbletonSlices\ (keeps recent ones).
 void CleanupOldTempBounces(uint32_t maxAgeHours = 24) noexcept;

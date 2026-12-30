@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <numbers>
 
 namespace viewer {
 
@@ -133,6 +134,7 @@ bool WasapiPlayer::Play() {
             playheadFrame_.store(rStart, std::memory_order_release);
         }
 
+        seekRequested_.store(false, std::memory_order_release);
         ::ResetEvent(stopEvent_.Get());
         playing_.store(true, std::memory_order_release);
 
@@ -198,6 +200,14 @@ void WasapiPlayer::SetGain(float linearGain) noexcept {
 
 float WasapiPlayer::GetGain() const noexcept {
     return gain_.load(std::memory_order_acquire);
+}
+
+void WasapiPlayer::SetPan(float pan) noexcept {
+    pan_.store(std::clamp(pan, -1.0f, 1.0f), std::memory_order_release);
+}
+
+float WasapiPlayer::GetPan() const noexcept {
+    return pan_.load(std::memory_order_acquire);
 }
 
 void WasapiPlayer::SetPitchSemitones(float semitones) noexcept {
@@ -300,7 +310,8 @@ void WasapiPlayer::AudioThreadMain(
 
     // Prefer initializing directly at the file's sample rate with Windows Shared-Mode AUTOCONVERTPCM.
     // If the driver rejects an unusual rate, fall back cleanly to the endpoint's native mix format.
-    const uint32_t desiredChannels = (buffer->channels == 1) ? 1u : 2u;
+    // Always open a stereo stream so mono samples pan cleanly across L/R audition outputs.
+    constexpr uint32_t desiredChannels = 2u;
     WAVEFORMATEXTENSIBLE requestedFmt = MakeFloatFormat(buffer->sampleRate, desiredChannels);
     ableton_core::CoTaskMemPtr<WAVEFORMATEX> mixFmt;
 
@@ -398,6 +409,35 @@ void WasapiPlayer::AudioThreadMain(
     const uint32_t fadeInTotalFrames = std::max<uint32_t>(1u, (outSampleRate * 2u) / 1000u);
     uint32_t fadeInProgress = 0;
 
+    // 0 dB-center cosine stereo balance pan law (exact 0.0 at hard L/R, 1.0/1.0 at center).
+    auto computePanGains = [](float panVal, float& outL, float& outR) noexcept {
+        constexpr float kHalfPi = std::numbers::pi_v<float> * 0.5f;
+        const float p = std::clamp(panVal, -1.0f, 1.0f);
+        if (p >= 1.0f) {
+            outL = 0.0f;
+            outR = 1.0f;
+        } else if (p <= -1.0f) {
+            outL = 1.0f;
+            outR = 0.0f;
+        } else if (p > 0.0f) {
+            outL = std::cos(p * kHalfPi);
+            outR = 1.0f;
+        } else if (p < 0.0f) {
+            outL = 1.0f;
+            outR = std::cos(-p * kHalfPi);
+        } else {
+            outL = 1.0f;
+            outR = 1.0f;
+        }
+    };
+
+    // 5 ms one-pole parameter smoother so slider drags stay zipper-free.
+    const float smoothAlpha = 1.0f - std::exp(-1.0f / (0.005f * static_cast<float>(std::max<uint32_t>(1u, outSampleRate))));
+    float smoothedGain = gain_.load(std::memory_order_acquire);
+    float smoothedPanL = 1.0f;
+    float smoothedPanR = 1.0f;
+    computePanGains(pan_.load(std::memory_order_acquire), smoothedPanL, smoothedPanR);
+
     bool finishedNatural = false;
     bool draining = false;
 
@@ -429,7 +469,10 @@ void WasapiPlayer::AudioThreadMain(
             ? rEndRaw
             : buffer->frameCount;
         const bool loop = loopEnabled_.load(std::memory_order_acquire);
-        const float linearGain = gain_.load(std::memory_order_acquire);
+        const float targetGain = gain_.load(std::memory_order_acquire);
+        float targetPanL = 1.0f;
+        float targetPanR = 1.0f;
+        computePanGains(pan_.load(std::memory_order_acquire), targetPanL, targetPanR);
         const float semitones = pitchSemitones_.load(std::memory_order_acquire);
         const double pitchRatio = (semitones == 0.0f) ? 1.0 : std::pow(2.0, static_cast<double>(semitones) / 12.0);
         const double stepFrames = srcStepPerOutFrame * pitchRatio;
@@ -454,14 +497,18 @@ void WasapiPlayer::AudioThreadMain(
             float right = 0.0f;
             SampleFrameInterpolated(*buffer, srcFramePos, left, right);
 
-            float env = linearGain;
+            smoothedGain += (targetGain - smoothedGain) * smoothAlpha;
+            smoothedPanL += (targetPanL - smoothedPanL) * smoothAlpha;
+            smoothedPanR += (targetPanR - smoothedPanR) * smoothAlpha;
+
+            float env = smoothedGain;
             if (fadeInProgress < fadeInTotalFrames) {
                 env *= static_cast<float>(fadeInProgress) / static_cast<float>(fadeInTotalFrames);
                 ++fadeInProgress;
             }
 
-            left *= env;
-            right *= env;
+            left *= env * smoothedPanL;
+            right *= env * smoothedPanR;
 
             if (std::fabs(left) >= 0.999f || std::fabs(right) >= 0.999f) {
                 blockClipped = true;
