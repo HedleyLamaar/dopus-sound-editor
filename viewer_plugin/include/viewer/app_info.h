@@ -8,7 +8,7 @@
 namespace viewer {
 
 inline constexpr uint16_t kAppVersionMajor = 1;
-inline constexpr uint16_t kAppVersionMinor = 0;
+inline constexpr uint16_t kAppVersionMinor = 1;
 inline constexpr uint16_t kAppVersionPatch = 0;
 
 inline constexpr DWORD kAppVersionHigh =
@@ -16,7 +16,7 @@ inline constexpr DWORD kAppVersionHigh =
 inline constexpr DWORD kAppVersionLow =
     (static_cast<DWORD>(kAppVersionPatch) << 16);
 
-inline constexpr std::wstring_view kAppVersionString = L"1.0.0";
+inline constexpr std::wstring_view kAppVersionString = L"1.1.0";
 inline constexpr std::wstring_view kAppName = L"DOpus Sound Editor for Ableton";
 inline constexpr std::wstring_view kSuiteName = L"DOpus Sound Editor for Ableton";
 inline constexpr std::wstring_view kAuthorName = L"Berkeley Goodloe";

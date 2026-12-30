@@ -340,6 +340,35 @@ DspResult DspStripSilence(
     return res;
 }
 
+DspResult DspApplyGain(
+    const AudioBuffer& buf,
+    float gainDb,
+    uint64_t startFrame,
+    uint64_t endFrame) {
+    if (buf.frameCount == 0 || buf.channels == 0) {
+        return {nullptr, L"No audio loaded."};
+    }
+
+    const float clampedDb = std::clamp(gainDb, -48.0f, 48.0f);
+    if (std::fabs(clampedDb) < 0.01f) {
+        return {nullptr, L"Gain unchanged (0.0 dB)."};
+    }
+
+    NormalizeRange(buf.frameCount, startFrame, endFrame);
+
+    const float gain = std::pow(10.0f, clampedDb / 20.0f);
+    const size_t startIdx = static_cast<size_t>(startFrame * buf.channels);
+    const size_t endIdx = static_cast<size_t>(endFrame * buf.channels);
+
+    std::vector<float> outSamples = buf.samples;
+    for (size_t i = startIdx; i < endIdx; ++i) {
+        outSamples[i] = std::clamp(outSamples[i] * gain, -1.0f, 1.0f);
+    }
+
+    auto out = FinalizeBuffer(buf, std::move(outSamples), buf.channels, buf.frameCount);
+    return {std::move(out), std::format(L"Applied gain {:+.1f} dB", clampedDb)};
+}
+
 DspResult DspNormalizePeak(
     const AudioBuffer& buf,
     float targetDbfs,

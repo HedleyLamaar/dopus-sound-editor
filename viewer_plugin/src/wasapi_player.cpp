@@ -103,6 +103,7 @@ void WasapiPlayer::SetBuffer(std::shared_ptr<const ableton_core::AudioBuffer> bu
     regionStartFrame_.store(0, std::memory_order_release);
     regionEndFrame_.store(0, std::memory_order_release);
     seekRequested_.store(false, std::memory_order_release);
+    liveClipping_.store(false, std::memory_order_release);
 }
 
 bool WasapiPlayer::Play() {
@@ -195,7 +196,7 @@ void WasapiPlayer::SetPlayRegion(uint64_t startFrame, uint64_t endFrame) noexcep
 }
 
 void WasapiPlayer::SetGain(float linearGain) noexcept {
-    gain_.store(std::clamp(linearGain, 0.0f, 4.0f), std::memory_order_release);
+    gain_.store(std::clamp(linearGain, 0.0f, 16.0f), std::memory_order_release);
 }
 
 float WasapiPlayer::GetGain() const noexcept {
@@ -222,8 +223,13 @@ bool WasapiPlayer::HasOutputClipped() const noexcept {
     return outputClipped_.load(std::memory_order_acquire);
 }
 
+bool WasapiPlayer::IsLiveClipping() const noexcept {
+    return liveClipping_.load(std::memory_order_acquire);
+}
+
 void WasapiPlayer::ClearClipHold() noexcept {
     outputClipped_.store(false, std::memory_order_release);
+    liveClipping_.store(false, std::memory_order_release);
 }
 
 bool WasapiPlayer::IsPlaying() const noexcept {
@@ -240,6 +246,7 @@ void WasapiPlayer::StopAudioThread() {
     {
         std::scoped_lock lock(controlMutex_);
         wasPlaying = playing_.exchange(false, std::memory_order_acq_rel);
+        liveClipping_.store(false, std::memory_order_release);
         if (stopEvent_) {
             ::SetEvent(stopEvent_.Get());
         }
@@ -531,6 +538,7 @@ void WasapiPlayer::AudioThreadMain(
         if (blockClipped) {
             outputClipped_.store(true, std::memory_order_release);
         }
+        liveClipping_.store(blockClipped, std::memory_order_release);
 
         const uint64_t clampedCursor = std::min<uint64_t>(
             static_cast<uint64_t>(std::max(0.0, srcFramePos)),
@@ -543,6 +551,7 @@ void WasapiPlayer::AudioThreadMain(
     // Pre-fill initial buffer before starting the WASAPI stream.
     if (!fillRenderBuffer(bufferFrameCount)) {
         playing_.store(false, std::memory_order_release);
+        liveClipping_.store(false, std::memory_order_release);
         NotifyStateChanged(false);
         return;
     }
@@ -550,6 +559,7 @@ void WasapiPlayer::AudioThreadMain(
     hr = audioClient->Start();
     if (FAILED(hr)) {
         playing_.store(false, std::memory_order_release);
+        liveClipping_.store(false, std::memory_order_release);
         NotifyStateChanged(false);
         return;
     }
@@ -599,6 +609,7 @@ void WasapiPlayer::AudioThreadMain(
     }
 
     audioClient->Stop();
+    liveClipping_.store(false, std::memory_order_release);
 
     if (finishedNatural) {
         const uint64_t rStart = regionStartFrame_.load(std::memory_order_acquire);

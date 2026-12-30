@@ -23,6 +23,8 @@ struct ViewerTheme {
     D2D1_COLOR_F textDisabled{};
     D2D1_COLOR_F wavePeak{};
     D2D1_COLOR_F waveRms{};
+    D2D1_COLOR_F wavePeakOutline{};
+    D2D1_COLOR_F waveRmsOutline{};
     D2D1_COLOR_F selectionFill{};
     D2D1_COLOR_F selectionBorder{};
     D2D1_COLOR_F playhead{};
@@ -61,6 +63,8 @@ inline ViewerTheme MakeDarkTheme() noexcept {
         .textDisabled = RgbHex(0x5E5E66),
         .wavePeak = RgbHex(0x4EA1D3, 0.85f),
         .waveRms = RgbHex(0x88CCF1, 0.95f),
+        .wavePeakOutline = RgbHex(0x7CC8F8, 0.98f),
+        .waveRmsOutline = RgbHex(0xFFE082, 0.95f),
         .selectionFill = RgbHex(0xFF764D, 0.22f),
         .selectionBorder = RgbHex(0xFF764D, 0.95f),
         .playhead = RgbHex(0xFF764D),
@@ -93,6 +97,8 @@ inline ViewerTheme MakeLightTheme() noexcept {
         .textDisabled = RgbHex(0xA4A4AE),
         .wavePeak = RgbHex(0x2B7BB9, 0.78f),
         .waveRms = RgbHex(0x165383, 0.92f),
+        .wavePeakOutline = RgbHex(0x155A92, 0.98f),
+        .waveRmsOutline = RgbHex(0xC26A00, 0.95f),
         .selectionFill = RgbHex(0xE04F26, 0.18f),
         .selectionBorder = RgbHex(0xE04F26, 0.92f),
         .playhead = RgbHex(0xE04F26),
@@ -136,12 +142,20 @@ inline ViewerTheme DetectSystemTheme() noexcept {
 inline void ApplyCustomWaveformColors(
     ViewerTheme& theme,
     uint32_t primaryRgb,
-    uint32_t secondaryRgb) noexcept {
+    uint32_t secondaryRgb,
+    uint32_t peakOutlineRgb = 0,
+    uint32_t rmsOutlineRgb = 0) noexcept {
     if (primaryRgb != 0) {
         theme.wavePeak = RgbHex(primaryRgb, theme.isDark ? 0.88f : 0.80f);
     }
     if (secondaryRgb != 0) {
         theme.waveRms = RgbHex(secondaryRgb, 0.95f);
+    }
+    if (peakOutlineRgb != 0) {
+        theme.wavePeakOutline = RgbHex(peakOutlineRgb, 0.98f);
+    }
+    if (rmsOutlineRgb != 0) {
+        theme.waveRmsOutline = RgbHex(rmsOutlineRgb, 0.95f);
     }
 }
 
@@ -150,11 +164,13 @@ inline ViewerTheme ResolveTheme(
     int themeMode,
     bool hostDarkHint,
     uint32_t primaryRgb,
-    uint32_t secondaryRgb) noexcept {
+    uint32_t secondaryRgb,
+    uint32_t peakOutlineRgb = 0,
+    uint32_t rmsOutlineRgb = 0) noexcept {
     ViewerTheme t = (themeMode == 1)
         ? MakeDarkTheme()
         : (themeMode == 2 ? MakeLightTheme() : (hostDarkHint ? MakeDarkTheme() : MakeLightTheme()));
-    ApplyCustomWaveformColors(t, primaryRgb, secondaryRgb);
+    ApplyCustomWaveformColors(t, primaryRgb, secondaryRgb, peakOutlineRgb, rmsOutlineRgb);
     return t;
 }
 

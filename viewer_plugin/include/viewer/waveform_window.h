@@ -96,6 +96,7 @@ private:
         DragToLive,
         DspTrim,
         DspStrip,
+        DspGain,
         DspNormalize,
         DspDcOffset,
         DspSplitLR,
@@ -181,6 +182,13 @@ private:
         About = 2
     };
 
+    enum class WaveformColorSlot {
+        PeakFill,
+        RmsFill,
+        PeakOutline,
+        RmsOutline
+    };
+
     enum class SettingsHitId {
         None,
         TabGeneral,
@@ -202,8 +210,15 @@ private:
         CycleStripThresh,
         CycleStripPad,
         CycleFadeMs,
+        WaveStyleFilled,
+        WaveStyleOutline,
+        WaveStyleBoth,
+        ToggleShowWavePeak,
+        ToggleShowWaveRms,
         PickPrimaryColor,
         PickSecondaryColor,
+        PickPeakOutlineColor,
+        PickRmsOutlineColor,
         ResetColors,
         PresetPrimary0,
         PresetPrimary1,
@@ -213,6 +228,14 @@ private:
         PresetSecondary1,
         PresetSecondary2,
         PresetSecondary3,
+        PresetPeakOutline0,
+        PresetPeakOutline1,
+        PresetPeakOutline2,
+        PresetPeakOutline3,
+        PresetRmsOutline0,
+        PresetRmsOutline1,
+        PresetRmsOutline2,
+        PresetRmsOutline3,
         AboutOpenGitHub,
         AboutOpenUsePolicy,
         AboutCheckUpdate,
@@ -228,10 +251,26 @@ private:
         DraggingMarker,
         DraggingMixerVolume,
         DraggingMixerPan,
+        DraggingGainSlider,
         LoopingMarkerSegment,
         PendingDragMarkerSegmentToLive,
         PendingDragToLive,
         Panning
+    };
+
+    enum class GainHitId {
+        None,
+        Slider,
+        StepDown,
+        StepUp,
+        Reset,
+        Apply,
+        Cancel
+    };
+
+    struct GainHitZone {
+        GainHitId id = GainHitId::None;
+        D2D1_RECT_F rect{};
     };
 
     enum class MixerHitId {
@@ -329,8 +368,13 @@ private:
         bool hasMarkerBar = false;
         D2D1_RECT_F canvasRect{};
         D2D1_RECT_F mixerBadgeRect{};
+        D2D1_RECT_F dspGainBtnRect{};
+        D2D1_RECT_F clipIndicatorRect{};
+        D2D1_RECT_F clipDotRect{};
+        D2D1_RECT_F clipPillRect{};
         D2D1_RECT_F infoBadgeRect{};
         D2D1_RECT_F infoSummaryRect{};
+        std::wstring infoSummaryText;
         D2D1_RECT_F infoFontDecRect{};
         D2D1_RECT_F infoFontIncRect{};
         D2D1_RECT_F row1OverflowBtnRect{};
@@ -377,6 +421,20 @@ private:
     [[nodiscard]] MixerHitId HitTestMixer(float dipX, float dipY, const D2D1_RECT_F& cardRect) const;
     void UpdateMixerVolumeFromDipX(float dipX, const D2D1_RECT_F& cardRect) noexcept;
     void UpdateMixerPanFromDipX(float dipX, const D2D1_RECT_F& cardRect) noexcept;
+    void OpenGainPopover();
+    void CloseGainPopover(bool restoreAudition = true) noexcept;
+    void ApplyGainPopover();
+    [[nodiscard]] D2D1_RECT_F ComputeGainPopoverRect(const LayoutMetrics& layout) const noexcept;
+    [[nodiscard]] std::vector<GainHitZone> BuildGainHitZones(
+        const D2D1_RECT_F& popRect,
+        D2D1_RECT_F& outSliderTrack) const;
+    [[nodiscard]] GainHitId HitTestGain(float dipX, float dipY, const D2D1_RECT_F& popRect) const;
+    void UpdateGainDbFromDipX(float dipX, const D2D1_RECT_F& popRect) noexcept;
+    [[nodiscard]] float MeasureTextWidthDip(
+        std::wstring_view text,
+        IDWriteTextFormat* format,
+        float maxWidthDip) const noexcept;
+    [[nodiscard]] std::wstring FormatFooterSummary(float availWidthDip) const;
     [[nodiscard]] D2D1_RECT_F ComputeMarkerFlagRect(size_t markerIdx, const LayoutMetrics& layout) const noexcept;
     [[nodiscard]] int HitTestMarker(float dipX, float dipY, const LayoutMetrics& layout) const noexcept;
     [[nodiscard]] std::wstring FormatActiveTimecode() const;
@@ -393,9 +451,7 @@ private:
     void SyncPlayerRegion() noexcept;
     void SyncAuditionGain() noexcept;
     void RefreshLoudnessStats();
-    [[nodiscard]] bool IsClipHoldActive() const noexcept {
-        return (loudnessStats_.clipped && !clipHoldDismissed_) || player_.HasOutputClipped();
-    }
+    [[nodiscard]] bool IsClipHoldActive() const noexcept;
     void ResetViewRange() noexcept;
     void ZoomAroundDipX(float dipX, double zoomFactor) noexcept;
     void PanByDipDelta(float dipDeltaX) noexcept;
@@ -428,7 +484,7 @@ private:
     // DSP, Undo, Save, Color Picker, and OLE Drag-and-Drop
     void ExecuteButtonAction(ButtonId id, bool shiftHeld, bool rightClick = false);
     void ExecuteSettingsItem(SettingsHitId item);
-    void OpenWaveformColorPicker(bool primary);
+    void OpenWaveformColorPicker(WaveformColorSlot slot);
     void ApplyDspResult(ableton_core::DspResult result, bool clearSelectionAfter);
     void PerformUndo();
     void PerformSaveAtomic();
@@ -466,6 +522,7 @@ private:
     void DrawMarkers(const LayoutMetrics& layout);
     void DrawBottomFooterAndInfoCard(const LayoutMetrics& layout);
     void DrawMixerCard(const LayoutMetrics& layout);
+    void DrawGainPopover(const LayoutMetrics& layout);
     void DrawCenterMessage(const D2D1_RECT_F& rect, std::wstring_view text, bool isError);
     void DrawAlsXRayView();
     void DrawTooltipOverlay(const LayoutMetrics& layout);
@@ -578,6 +635,9 @@ private:
     ButtonId hoveredOverflowItem_ = ButtonId::None;
     bool mixerPopupOpen_ = false;
     MixerHitId hoveredMixerItem_ = MixerHitId::None;
+    bool gainPopupOpen_ = false;
+    float gainPreviewDb_ = 0.0f;
+    GainHitId hoveredGainItem_ = GainHitId::None;
     bool infoPopupOpen_ = false;
     SettingsHitId hoveredSettingsItem_ = SettingsHitId::None;
     bool tooltipVisible_ = false;

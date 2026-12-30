@@ -44,6 +44,13 @@ struct SplitStereoResult {
     float thresholdDbfs = -48.0f,
     float padMs = 5.0f);
 
+// Applies fixed gainDb [-48.0, +48.0] over [startFrame, endFrame) (or full buffer if endFrame == 0).
+[[nodiscard]] DspResult DspApplyGain(
+    const AudioBuffer& buf,
+    float gainDb,
+    uint64_t startFrame = 0,
+    uint64_t endFrame = 0);
+
 // Peak-normalizes [startFrame, endFrame) (or full buffer if endFrame == 0) to targetDbfs.
 [[nodiscard]] DspResult DspNormalizePeak(
     const AudioBuffer& buf,

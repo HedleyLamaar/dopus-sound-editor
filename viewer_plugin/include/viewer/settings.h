@@ -34,10 +34,15 @@ struct ViewerSettings {
     float uiScale = 1.0f;                   // 0.75f .. 2.0f (overall UI zoom)
     int themeMode = 0;                      // 0 = Auto, 1 = Dark, 2 = Light
     int specDisplayMode = 0;                // 0 = Waveform, 1 = Overlay, 2 = Spectrogram
+    int waveformStyle = 0;                  // 0 = Filled, 1 = Outline, 2 = Filled + Outline
+    bool showWavePeak = true;
+    bool showWaveRms = true;
 
     // 0 = use theme default; otherwise 0x00RRGGBB
     uint32_t wavePrimaryRgb = 0;
     uint32_t waveSecondaryRgb = 0;
+    uint32_t wavePeakOutlineRgb = 0;
+    uint32_t waveRmsOutlineRgb = 0;
 
     // Cached GitHub update check metadata ([Update] section)
     uint64_t lastUpdateCheckUnix = 0;
@@ -117,9 +122,15 @@ struct ViewerSettings {
             static_cast<int>(::GetPrivateProfileIntW(L"Viewer", L"ThemeMode", 0, path.c_str())), 0, 2);
         specDisplayMode = std::clamp(
             static_cast<int>(::GetPrivateProfileIntW(L"Viewer", L"SpecDisplayMode", 0, path.c_str())), 0, 2);
+        waveformStyle = std::clamp(
+            static_cast<int>(::GetPrivateProfileIntW(L"Viewer", L"WaveformStyle", 0, path.c_str())), 0, 2);
+        showWavePeak = ::GetPrivateProfileIntW(L"Viewer", L"ShowWavePeak", 1, path.c_str()) != 0;
+        showWaveRms = ::GetPrivateProfileIntW(L"Viewer", L"ShowWaveRms", 1, path.c_str()) != 0;
 
         wavePrimaryRgb = ::GetPrivateProfileIntW(L"Viewer", L"WavePrimaryRgb", 0, path.c_str()) & 0x00FFFFFFu;
         waveSecondaryRgb = ::GetPrivateProfileIntW(L"Viewer", L"WaveSecondaryRgb", 0, path.c_str()) & 0x00FFFFFFu;
+        wavePeakOutlineRgb = ::GetPrivateProfileIntW(L"Viewer", L"WavePeakOutlineRgb", 0, path.c_str()) & 0x00FFFFFFu;
+        waveRmsOutlineRgb = ::GetPrivateProfileIntW(L"Viewer", L"WaveRmsOutlineRgb", 0, path.c_str()) & 0x00FFFFFFu;
 
         wchar_t buf[512]{};
         ::GetPrivateProfileStringW(L"Update", L"LastCheckUnix", L"0", buf, static_cast<DWORD>(std::size(buf)), path.c_str());
@@ -167,8 +178,13 @@ struct ViewerSettings {
         writeInt(L"UiScalePercent", static_cast<int>(uiScale * 100.0f + 0.5f));
         writeInt(L"ThemeMode", themeMode);
         writeInt(L"SpecDisplayMode", specDisplayMode);
+        writeInt(L"WaveformStyle", waveformStyle);
+        writeInt(L"ShowWavePeak", showWavePeak ? 1 : 0);
+        writeInt(L"ShowWaveRms", showWaveRms ? 1 : 0);
         writeUint(L"WavePrimaryRgb", wavePrimaryRgb);
         writeUint(L"WaveSecondaryRgb", waveSecondaryRgb);
+        writeUint(L"WavePeakOutlineRgb", wavePeakOutlineRgb);
+        writeUint(L"WaveRmsOutlineRgb", waveRmsOutlineRgb);
 
         const std::wstring lastCheckStr = std::to_wstring(lastUpdateCheckUnix);
         ::WritePrivateProfileStringW(L"Update", L"LastCheckUnix", lastCheckStr.c_str(), path.c_str());

@@ -55,6 +55,7 @@ public:
 
     // Live clip-hold indicator (tracks whether audition output reached >= 0 dBFS).
     [[nodiscard]] bool HasOutputClipped() const noexcept;
+    [[nodiscard]] bool IsLiveClipping() const noexcept;
     void ClearClipHold() noexcept;
 
     [[nodiscard]] bool IsPlaying() const noexcept;
@@ -83,6 +84,7 @@ private:
     std::atomic<float> pan_{0.0f};
     std::atomic<float> pitchSemitones_{0.0f};
     std::atomic<bool> outputClipped_{false};
+    std::atomic<bool> liveClipping_{false};
     std::atomic<bool> seekRequested_{false};
     std::atomic<uint64_t> seekTargetFrame_{0};
 };

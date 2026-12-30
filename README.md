@@ -1,6 +1,6 @@
 <img width="366" height="509" alt="image" src="https://github.com/user-attachments/assets/3ccca55e-d361-4034-a1a6-11b06fa35068" />
 
-# DOpus Sound Editor for Ableton v1.0.0 (Windows x64)
+# DOpus Sound Editor for Ableton v1.1.0 (Windows x64)
 
 Production-grade **Viewer Plugin DLL**, **companion CLI helper**, and **JScript Add-in** for **Directory Opus 13** (**Windows 10 / Windows 11 x64 only**) tailored to **Ableton Live 12**.
 
@@ -12,7 +12,7 @@ Production-grade **Viewer Plugin DLL**, **companion CLI helper**, and **JScript 
 
 ## Install (End Users)
 
-1. Download the latest **`DOpusSoundEditorForAbleton-Setup-x64-v1.0.0.exe`** from the [GitHub Releases](https://github.com/HedleyLamaar/dopus-sound-editor/releases) page.
+1. Download the latest **`DOpusSoundEditorForAbleton-Setup-x64-v1.1.0.exe`** from the [GitHub Releases](https://github.com/HedleyLamaar/dopus-sound-editor/releases) page.
 2. Run the setup wizard (requires Administrator privileges to install into `C:\Program Files\GPSoftware\Directory Opus\Viewers\`).
    - Automatically detects your Directory Opus 13 install folder from the registry.
    - Removes any legacy `%AppData%\GPSoftware\Directory Opus\Viewers\dopus_ableton_viewer.dll` copy to prevent duplicates.
@@ -30,15 +30,18 @@ To uninstall, use **Windows Settings → Apps → Installed apps → DOpus Sound
 
 - **Zero File Locking:** Audio files and `.als` sets are read via `CreateFileW` (`FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE`) and closed immediately before decoding—never blocking renames, deletes, or drags into Ableton Live 12.
 - **Interactive Direct2D Waveform Viewer (`.wav`, `.flac`, `.aiff`, `.mp3`, `.ogg`):**
-  - Multi-level mipmapped peak + RMS waveform, spectrogram heatmap / overlay modes, stereo L/R split lanes, DPI scaling, overall **UI Zoom** (`Ctrl +/-/0`), and Windows dark/light theme matching.
-  - **WASAPI Shared-Mode** event-driven playback (`AUDCLNT_SHAREMODE_SHARED`) on an MMCSS `"Pro Audio"` thread—never conflicts with Ableton's ASIO interface.
+  - Multi-level mipmapped peak + RMS waveform with **Filled**, **Outline**, and **Both** (`Filled + Outline`) styles, independent **Show Peak** / **Show RMS** visibility toggles, and 4 customizable color controls (**Peak Fill**, **RMS Fill**, **Peak Line**, **RMS Line**).
+  - Spectrogram heatmap / overlay modes, stereo L/R split lanes, DPI scaling, overall **UI Zoom** (`Ctrl +/-/0`), and Windows dark/light theme matching.
+  - **WASAPI Shared-Mode** event-driven playback (`AUDCLNT_SHAREMODE_SHARED`) on an MMCSS `"Pro Audio"` thread—never conflicts with Ableton's ASIO interface. Automatically reverts `PAUSE` back to `PLAY` when non-looped playback finishes.
+  - **Persistent Audition Mixer (`MIXER ▴/▾`, bottom-left):** Expandable floating card with smooth **Volume** (`-∞` to `0.0 dB` quadratic taper) and **Pan** (`50L`–`C`–`50R`) audition-only controls saved across sessions in `settings.ini`.
   - **Region Selection & Zero-Crossing Snap (`Z`):** Click-and-drag selection, resizable edges, seamless looping (`L`), varispeed pitch badge, and optional `-14 LUFS` loudness matching.
-  - **Interactive Cue Markers (`M` / `Del` / `Ctrl+Shift+M`):** Add, drag to move, double-click to rename, delete, embed in saved `.wav` files, or split into numbered WAV slices.
-  - **Direct Drag-and-Drop to Ableton Live 12:** Hold & drag **`DRAG -> LIVE`** (or **`Alt + Drag`** inside a selection) to bounce a clean 24-bit `.wav` slice via OLE `DoDragDrop` (`CF_HDROP`).
-  - **Quick DSP Toolbar:** `TRIM`, `STRIP`, `NORM` (`Shift`/right-click = `-3 dB`), `DC`, `SPLIT L/R`, `MONO`, `REV`, `FADE`, `UNDO` (`Ctrl+Z`), atomic `SAVE` (`Ctrl+S`).
+  - **Interactive Cue Markers & Dedicated Marker Bar (`M` / `Del` / `Ctrl+Shift+M`):** When a sample contains markers, a dedicated 22 DIP **Marker Bar** appears underneath the timeline ruler so marker tags never overlap tick labels. Click+hold on any segment (including before the first marker or after the last) to momentarily loop it, **`Alt + Drag`** a segment to bounce and drop it directly into Ableton Live 12, double-click pills to rename, drag to move, or split into numbered WAV slices.
+  - **Direct Drag-and-Drop to Ableton Live 12:** Hold & drag **`DRAG -> LIVE`** (or **`Alt + Drag`** inside a selection or marker segment) to bounce a clean 24-bit `.wav` slice via OLE `DoDragDrop` (`CF_HDROP`).
+  - **Quick DSP Toolbar & Real-Time `GAIN` Control:** `TRIM`, `STRIP`, **`GAIN`** (floating popover between `STRIP` and `NORM` with ±24 dB real-time audition preview, live projected peak/clip readout, `-0.5`/`+0.5`/`0 dB` controls, `Enter` to apply, `Esc` to cancel), `NORM` (`Shift`/right-click = `-3 dB`), `DC`, `SPLIT L/R`, `MONO`, `REV`, `FADE`, `UNDO` (`Ctrl+Z`), atomic `SAVE` (`Ctrl+S`).
+  - **Live Peak / Clip Footer Indicator:** Compact indicator dot immediately left of the bottom-footer file info summary (dark when safe, glowing red with a red **`CLIP`** pill when peaks/true-peaks hit ≥ 0 dB or output clips). Updates live during `GAIN` preview so reducing level below 0 dB clears clipping immediately; clicking clears active clip holds outside preview mode.
   - **Audio Converter Overlay (`CONVERT`, `Ctrl+Shift+C`):** Convert or re-export to **WAV, FLAC, AIFF, MP3, or OGG** with customizable sample rate (windowed-sinc resampler), bit depth/compression/bitrate, channels, default save directory set to the current folder, and option to load the converted file afterward.
   - **Responsive Layout & Overflow Menus:** Toolbar buttons collapse cleanly into Row 1 (`▾`) and Row 2 (`MORE ▾`) dropdown menus on narrow panes; `SETTINGS` switches responsively to a vector gear icon; the active timecode relocates into a compact bottom-right waveform badge; the expandable **Info Card** (`INFO ▾/▴`) is right-aligned along the bottom footer with resizable text.
-  - **Hover Tooltips & 3-Tab Settings Popover (`General` | `DSP & Colors` | `About`):** Persistent INI settings in `%LocalAppData%\DOpusAbletonSuite\settings.ini` including waveform primary/secondary color pickers, lossless auto-save BPM/Key metadata tags, and update controls.
+  - **Hover Tooltips & 3-Tab Settings Popover (`General` | `DSP & Colors` | `About`):** Persistent INI settings in `%LocalAppData%\DOpusAbletonSuite\settings.ini` including waveform styles, Peak/RMS visibility toggles, 4 waveform color pickers/presets, lossless auto-save BPM/Key metadata tags, Mixer state, and update controls.
 - **GitHub Update Checker & Banner:** Automatically checks GitHub Releases (`releases/latest`, falling back to `version.json` on `main`) every 24 hours via WinHTTP (non-blocking). Displays a yellow/black **`Update Available`** banner top-center of the waveform editor when a newer release exists; clicking opens the download page. Manual **Check for Update** and version info live in **Settings → About**.
 - **`.als` Project X-Ray:** Click any Ableton `.als` set to inspect Live version, BPM, root scale, track counts, VST3/VST2/AU plugins, and missing sample references inside the Viewer Pane.
 - **SQLite WAL Cache & `ableton_cli.exe`:** Caches BPM, Key/Camelot, EBU R128 LUFS, Peak dBFS, format, `.asd` status, and `.als` summaries at `%LocalAppData%\DOpusAbletonSuite\cache.db`, plus batch silence slicing.
@@ -65,7 +68,7 @@ cmake --build --preset x64-release
 powershell -ExecutionPolicy Bypass -File "scripts\deploy_plugin.ps1" -SkipBuild
 ```
 
-To build the distributable x64 installer (`dist\DOpusSoundEditorForAbleton-Setup-x64-v1.0.0.exe`):
+To build the distributable x64 installer (`dist\DOpusSoundEditorForAbleton-Setup-x64-v1.1.0.exe`):
 ```bat
 powershell -ExecutionPolicy Bypass -File "scripts\build_installer.ps1" -SkipBuild
 ```
