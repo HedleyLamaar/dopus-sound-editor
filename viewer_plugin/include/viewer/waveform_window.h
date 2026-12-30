@@ -89,6 +89,7 @@ private:
         Play,
         Loop,
         AutoPlay,
+        Follow,
         Snap,
         SpecToggle,
         PitchBadge,
@@ -188,7 +189,9 @@ private:
         RmsFill,
         PeakOutline,
         RmsOutline,
-        Playhead
+        Playhead,
+        SelectionEdge,
+        SelectionFill
     };
 
     enum class SettingsHitId {
@@ -199,6 +202,7 @@ private:
         ToggleTooltips,
         ToggleShortcutHints,
         ToggleAutoPlay,
+        ToggleFollowPlayhead,
         ToggleDefaultSnap,
         ToggleDragFades,
         ToggleLoudnessMatch,
@@ -223,6 +227,8 @@ private:
         PickPeakOutlineColor,
         PickRmsOutlineColor,
         PickPlayheadColor,
+        PickSelectionEdgeColor,
+        PickSelectionFillColor,
         ResetColors,
         AboutOpenGitHub,
         AboutOpenUsePolicy,
@@ -443,6 +449,11 @@ private:
     void ResetViewRange() noexcept;
     void ZoomAroundDipX(float dipX, double zoomFactor) noexcept;
     void PanByDipDelta(float dipDeltaX) noexcept;
+    void TogglePlaybackWithFollow();
+    void ComputeFollowBounds(double& outMaxStart, uint64_t& outRegionStart) const noexcept;
+    void SnapViewPlayheadToLeft(uint64_t playFrame) noexcept;
+    void OnPlaybackStartedForFollow() noexcept;
+    void UpdateFollowPlayhead() noexcept;
     [[nodiscard]] uint64_t DipXToFrame(float dipX, const D2D1_RECT_F& canvas) const noexcept;
     [[nodiscard]] float FrameToDipX(uint64_t frame, const D2D1_RECT_F& canvas) const noexcept;
 
@@ -597,6 +608,7 @@ private:
     // Viewport & selection state
     double viewStartFrame_ = 0.0;
     double viewEndFrame_ = 0.0;
+    bool followPausedByUser_ = false;
     bool snapToZeroCrossing_ = true;
     bool hasSelection_ = false;
     uint64_t selStartFrame_ = 0;

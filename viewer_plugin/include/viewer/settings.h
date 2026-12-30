@@ -21,6 +21,7 @@ struct ViewerSettings {
     bool microFadesOnDrag = true;
     bool loudnessMatchEnabled = false;
     bool autoPlayOnSelect = false;
+    bool followPlayhead = true;
     bool autoSaveBpmKeyMetadata = false;
     bool infoBoxOpen = true;                // Info card defaults open when active; collapsible from bottom-right footer
     bool mixerBoxOpen = false;              // Mixer card defaults collapsed on first run; collapsible from bottom-left footer
@@ -45,6 +46,8 @@ struct ViewerSettings {
     uint32_t wavePeakOutlineRgb = 0;
     uint32_t waveRmsOutlineRgb = 0;
     uint32_t playheadRgb = 0;
+    uint32_t selectionEdgeRgb = 0;
+    uint32_t selectionFillRgb = 0;
 
     // Cached GitHub update check metadata ([Update] section)
     uint64_t lastUpdateCheckUnix = 0;
@@ -86,6 +89,7 @@ struct ViewerSettings {
         microFadesOnDrag = ::GetPrivateProfileIntW(L"Viewer", L"MicroFadesOnDrag", 1, path.c_str()) != 0;
         loudnessMatchEnabled = ::GetPrivateProfileIntW(L"Viewer", L"LoudnessMatchEnabled", 0, path.c_str()) != 0;
         autoPlayOnSelect = ::GetPrivateProfileIntW(L"Viewer", L"AutoPlayOnSelect", 0, path.c_str()) != 0;
+        followPlayhead = ::GetPrivateProfileIntW(L"Viewer", L"FollowPlayhead", 1, path.c_str()) != 0;
         autoSaveBpmKeyMetadata = ::GetPrivateProfileIntW(L"Viewer", L"AutoSaveBpmKeyMetadata", 0, path.c_str()) != 0;
         infoBoxOpen = ::GetPrivateProfileIntW(L"Viewer", L"InfoBoxOpen", 1, path.c_str()) != 0;
         mixerBoxOpen = ::GetPrivateProfileIntW(L"Viewer", L"MixerBoxOpen", 0, path.c_str()) != 0;
@@ -135,6 +139,8 @@ struct ViewerSettings {
         wavePeakOutlineRgb = ::GetPrivateProfileIntW(L"Viewer", L"WavePeakOutlineRgb", 0, path.c_str()) & 0x00FFFFFFu;
         waveRmsOutlineRgb = ::GetPrivateProfileIntW(L"Viewer", L"WaveRmsOutlineRgb", 0, path.c_str()) & 0x00FFFFFFu;
         playheadRgb = ::GetPrivateProfileIntW(L"Viewer", L"PlayheadRgb", 0, path.c_str()) & 0x00FFFFFFu;
+        selectionEdgeRgb = ::GetPrivateProfileIntW(L"Viewer", L"SelectionEdgeRgb", 0, path.c_str()) & 0x00FFFFFFu;
+        selectionFillRgb = ::GetPrivateProfileIntW(L"Viewer", L"SelectionFillRgb", 0, path.c_str()) & 0x00FFFFFFu;
 
         wchar_t buf[512]{};
         ::GetPrivateProfileStringW(L"Update", L"LastCheckUnix", L"0", buf, static_cast<DWORD>(std::size(buf)), path.c_str());
@@ -169,6 +175,7 @@ struct ViewerSettings {
         writeInt(L"MicroFadesOnDrag", microFadesOnDrag ? 1 : 0);
         writeInt(L"LoudnessMatchEnabled", loudnessMatchEnabled ? 1 : 0);
         writeInt(L"AutoPlayOnSelect", autoPlayOnSelect ? 1 : 0);
+        writeInt(L"FollowPlayhead", followPlayhead ? 1 : 0);
         writeInt(L"AutoSaveBpmKeyMetadata", autoSaveBpmKeyMetadata ? 1 : 0);
         writeInt(L"InfoBoxOpen", infoBoxOpen ? 1 : 0);
         writeInt(L"MixerBoxOpen", mixerBoxOpen ? 1 : 0);
@@ -191,6 +198,8 @@ struct ViewerSettings {
         writeUint(L"WavePeakOutlineRgb", wavePeakOutlineRgb);
         writeUint(L"WaveRmsOutlineRgb", waveRmsOutlineRgb);
         writeUint(L"PlayheadRgb", playheadRgb);
+        writeUint(L"SelectionEdgeRgb", selectionEdgeRgb);
+        writeUint(L"SelectionFillRgb", selectionFillRgb);
 
         const std::wstring lastCheckStr = std::to_wstring(lastUpdateCheckUnix);
         ::WritePrivateProfileStringW(L"Update", L"LastCheckUnix", lastCheckStr.c_str(), path.c_str());

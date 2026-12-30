@@ -627,12 +627,11 @@ void WasapiPlayer::AudioThreadMain(
     audioClient->Stop();
     lastLiveClipTickMs_.store(0, std::memory_order_release);
 
+    const bool stillMarkedPlaying = playing_.exchange(false, std::memory_order_acq_rel);
     if (finishedNatural) {
         const uint64_t rStart = regionStartFrame_.load(std::memory_order_acquire);
         playheadFrame_.store(rStart, std::memory_order_release);
     }
-
-    const bool stillMarkedPlaying = playing_.exchange(false, std::memory_order_acq_rel);
     if (stillMarkedPlaying) {
         NotifyStateChanged(false);
     }

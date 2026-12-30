@@ -288,7 +288,9 @@ void WaveformWindow::ApplyCurrentTheme() noexcept {
         settings_.waveSecondaryRgb,
         settings_.wavePeakOutlineRgb,
         settings_.waveRmsOutlineRgb,
-        settings_.playheadRgb);
+        settings_.playheadRgb,
+        settings_.selectionEdgeRgb,
+        settings_.selectionFillRgb);
 }
 
 void WaveformWindow::ApplyEffectiveDpi() noexcept {
@@ -467,6 +469,7 @@ void WaveformWindow::LoadFileAsync(std::wstring_view filePath) {
     loadState_ = LoadState::Loading;
     viewStartFrame_ = 0.0;
     viewEndFrame_ = 0.0;
+    followPausedByUser_ = false;
 
     if (hwnd_ != nullptr) {
         ::InvalidateRect(hwnd_, nullptr, FALSE);
@@ -582,6 +585,7 @@ void WaveformWindow::Clear() {
     loadState_ = LoadState::Empty;
     viewStartFrame_ = 0.0;
     viewEndFrame_ = 0.0;
+    followPausedByUser_ = false;
 
     if (hwnd_ != nullptr && ::IsWindow(hwnd_)) {
         ::InvalidateRect(hwnd_, nullptr, FALSE);
@@ -1383,6 +1387,16 @@ void WaveformWindow::OpenWaveformColorPicker(WaveformColorSlot slot) {
                 ? settings_.playheadRgb
                 : (theme_.isDark ? 0xFF764Du : 0xE04F26u);
             break;
+        case WaveformColorSlot::SelectionEdge:
+            currentRgb = (settings_.selectionEdgeRgb != 0)
+                ? settings_.selectionEdgeRgb
+                : (theme_.isDark ? 0xFF764Du : 0xE04F26u);
+            break;
+        case WaveformColorSlot::SelectionFill:
+            currentRgb = (settings_.selectionFillRgb != 0)
+                ? settings_.selectionFillRgb
+                : (theme_.isDark ? 0xFF764Du : 0xE04F26u);
+            break;
     }
 
     CHOOSECOLORW cc{};
@@ -1414,6 +1428,14 @@ void WaveformWindow::OpenWaveformColorPicker(WaveformColorSlot slot) {
             case WaveformColorSlot::Playhead:
                 settings_.playheadRgb = chosen;
                 ShowToast(std::format(L"Playhead color: #{:06X}", chosen), false);
+                break;
+            case WaveformColorSlot::SelectionEdge:
+                settings_.selectionEdgeRgb = chosen;
+                ShowToast(std::format(L"Selection edges color: #{:06X}", chosen), false);
+                break;
+            case WaveformColorSlot::SelectionFill:
+                settings_.selectionFillRgb = chosen;
+                ShowToast(std::format(L"Selection fill color: #{:06X}", chosen), false);
                 break;
         }
         settings_.Save();
@@ -1450,8 +1472,8 @@ void WaveformWindow::ApplyDspResult(ableton_core::DspResult result, bool clearSe
 
     player_.SetBuffer(audioBuffer_);
     SyncPlayerRegion();
-    if (wasPlaying) {
-        player_.Play();
+    if (wasPlaying && player_.Play()) {
+        OnPlaybackStartedForFollow();
     }
 
     ShowToast(result.message, false);
@@ -1636,6 +1658,19 @@ void WaveformWindow::ExecuteSettingsItem(SettingsHitId item) {
             ShowToast(settings_.autoPlayOnSelect ? L"Autoplay on select: ON" : L"Autoplay on select: OFF", false);
             break;
 
+        case SettingsHitId::ToggleFollowPlayhead:
+            settings_.followPlayhead = !settings_.followPlayhead;
+            followPausedByUser_ = false;
+            settings_.Save();
+            if (settings_.followPlayhead && player_.IsPlaying()) {
+                SnapViewPlayheadToLeft(player_.GetPlayheadFrame());
+            }
+            if (hwnd_ != nullptr) {
+                ::InvalidateRect(hwnd_, nullptr, FALSE);
+            }
+            ShowToast(settings_.followPlayhead ? L"Follow playhead: ON" : L"Follow playhead: OFF", false);
+            break;
+
         case SettingsHitId::ToggleDefaultSnap:
             settings_.snapZeroCrossing = !settings_.snapZeroCrossing;
             snapToZeroCrossing_ = settings_.snapZeroCrossing;
@@ -1777,12 +1812,22 @@ void WaveformWindow::ExecuteSettingsItem(SettingsHitId item) {
             OpenWaveformColorPicker(WaveformColorSlot::Playhead);
             break;
 
+        case SettingsHitId::PickSelectionEdgeColor:
+            OpenWaveformColorPicker(WaveformColorSlot::SelectionEdge);
+            break;
+
+        case SettingsHitId::PickSelectionFillColor:
+            OpenWaveformColorPicker(WaveformColorSlot::SelectionFill);
+            break;
+
         case SettingsHitId::ResetColors:
             settings_.wavePrimaryRgb = 0;
             settings_.waveSecondaryRgb = 0;
             settings_.wavePeakOutlineRgb = 0;
             settings_.waveRmsOutlineRgb = 0;
             settings_.playheadRgb = 0;
+            settings_.selectionEdgeRgb = 0;
+            settings_.selectionFillRgb = 0;
             settings_.Save();
             ApplyCurrentTheme();
             ShowToast(L"Reset waveform colors to theme defaults", false);
@@ -1936,6 +1981,29 @@ void WaveformWindow::ExecuteButtonAction(ButtonId id, bool shiftHeld, bool right
         return;
     }
 
+    if (id == ButtonId::Follow) {
+        if (settings_.followPlayhead && followPausedByUser_ && player_.IsPlaying()) {
+            followPausedByUser_ = false;
+            SnapViewPlayheadToLeft(player_.GetPlayheadFrame());
+            if (hwnd_ != nullptr) {
+                ::InvalidateRect(hwnd_, nullptr, FALSE);
+            }
+            ShowToast(L"Follow playhead: resumed", false);
+            return;
+        }
+        settings_.followPlayhead = !settings_.followPlayhead;
+        followPausedByUser_ = false;
+        settings_.Save();
+        if (settings_.followPlayhead && player_.IsPlaying()) {
+            SnapViewPlayheadToLeft(player_.GetPlayheadFrame());
+        }
+        if (hwnd_ != nullptr) {
+            ::InvalidateRect(hwnd_, nullptr, FALSE);
+        }
+        ShowToast(settings_.followPlayhead ? L"Follow playhead: ON" : L"Follow playhead: OFF", false);
+        return;
+    }
+
     if (loadState_ != LoadState::Ready || !audioBuffer_) {
         return;
     }
@@ -1945,8 +2013,7 @@ void WaveformWindow::ExecuteButtonAction(ButtonId id, bool shiftHeld, bool right
 
     switch (id) {
         case ButtonId::Play:
-            player_.TogglePlayPause();
-            ::InvalidateRect(hwnd_, nullptr, FALSE);
+            TogglePlaybackWithFollow();
             break;
 
         case ButtonId::Loop:
@@ -2194,6 +2261,7 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case WM_TIMER: {
             if (wParam == kPlayheadTimerId) {
+                UpdateFollowPlayhead();
                 ::InvalidateRect(hwnd_, nullptr, FALSE);
                 return 0;
             }
@@ -2255,6 +2323,9 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case kMsgPlaybackState: {
             const bool playing = (wParam != 0);
+            if (!playing) {
+                followPausedByUser_ = false;
+            }
             SyncPlaybackTimer(playing);
             ::InvalidateRect(hwnd_, nullptr, FALSE);
             return 0;
@@ -2337,7 +2408,8 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                         }
                         const bool keepOpen = (openOverflowMenu_ == OverflowMenuKind::Row1) &&
                             (ovHit == ButtonId::Loop || ovHit == ButtonId::AutoPlay ||
-                             ovHit == ButtonId::Snap || ovHit == ButtonId::SpecToggle ||
+                             ovHit == ButtonId::Follow || ovHit == ButtonId::Snap ||
+                             ovHit == ButtonId::SpecToggle ||
                              ovHit == ButtonId::PitchBadge || ovHit == ButtonId::LoudnessMatch);
                         if (!keepOpen) {
                             CloseOverflowMenu();
@@ -2413,6 +2485,7 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                     outsideBtn == ButtonId::Play ||
                     outsideBtn == ButtonId::Loop ||
                     outsideBtn == ButtonId::AutoPlay ||
+                    outsideBtn == ButtonId::Follow ||
                     outsideBtn == ButtonId::MixerBadge ||
                     outsideBtn == ButtonId::ClipBadge ||
                     outsideBtn == ButtonId::InfoBadge;
@@ -3433,8 +3506,7 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
 
             switch (wParam) {
                 case VK_SPACE:
-                    player_.TogglePlayPause();
-                    ::InvalidateRect(hwnd_, nullptr, FALSE);
+                    TogglePlaybackWithFollow();
                     return 0;
                 case 'L':
                     player_.SetLoopEnabled(!player_.IsLoopEnabled());
@@ -3443,6 +3515,11 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 case 'A':
                     if (!ctrlHeld) {
                         ExecuteButtonAction(ButtonId::AutoPlay, false);
+                    }
+                    return 0;
+                case 'F':
+                    if (!ctrlHeld) {
+                        ExecuteButtonAction(ButtonId::Follow, false);
                     }
                     return 0;
                 case 'Z':
@@ -3847,11 +3924,16 @@ WaveformWindow::LayoutMetrics WaveformWindow::ComputeLayout() const {
     const std::wstring pitchLabel = (pitchInt == 0) ? L"0st" : std::format(L"{:+}st", pitchInt);
 
     std::vector<R1Candidate> r1Items;
-    r1Items.reserve(8);
+    r1Items.reserve(9);
     r1Items.push_back({ButtonId::Play, 52.0f, player_.IsPlaying() ? L"PAUSE" : L"PLAY",
                        player_.IsPlaying() ? L"Pause" : L"Play", L"Space", player_.IsPlaying(), ready, false});
     r1Items.push_back({ButtonId::Loop, 44.0f, L"LOOP", L"Loop", L"L", player_.IsLoopEnabled(), ready, false});
     r1Items.push_back({ButtonId::AutoPlay, 44.0f, L"AUTO", L"Autoplay on Select", L"A", settings_.autoPlayOnSelect, true, false});
+    const bool followPaused = settings_.followPlayhead && followPausedByUser_ && player_.IsPlaying();
+    const bool followActiveVisual = settings_.followPlayhead && !followPaused;
+    r1Items.push_back({ButtonId::Follow, 54.0f, L"FOLLOW",
+                       followPaused ? L"Follow Playhead (Paused)" : L"Follow Playhead",
+                       L"F", followActiveVisual, true, false});
     r1Items.push_back({ButtonId::Snap, 44.0f, L"SNAP", L"Audio & Zero-Cross Snap", L"Z", snapToZeroCrossing_, ready, false});
     r1Items.push_back({ButtonId::DragToLive, 86.0f, L"DRAG -> LIVE", L"Drag -> Ableton Live 12", L"", false, ready, true});
     r1Items.push_back({ButtonId::SpecToggle, 48.0f, specLabel, std::wstring(L"View: ") + specLabel, L"", settings_.specDisplayMode != 0, ready, false});
@@ -4378,6 +4460,7 @@ bool WaveformWindow::IsNearSelectionEdge(
 void WaveformWindow::ResetViewRange() noexcept {
     viewStartFrame_ = 0.0;
     viewEndFrame_ = audioBuffer_ ? static_cast<double>(audioBuffer_->frameCount) : 0.0;
+    followPausedByUser_ = false;
 }
 
 void WaveformWindow::ZoomAroundDipX(float dipX, double zoomFactor) noexcept {
@@ -4412,6 +4495,14 @@ void WaveformWindow::ZoomAroundDipX(float dipX, double zoomFactor) noexcept {
 
     viewStartFrame_ = newStart;
     viewEndFrame_ = newEnd;
+
+    if (player_.IsPlaying() && settings_.followPlayhead && !followPausedByUser_ &&
+        (viewEndFrame_ - viewStartFrame_) < total - 0.5) {
+        const double p = static_cast<double>(player_.GetPlayheadFrame());
+        if (p < viewStartFrame_ || p > viewEndFrame_) {
+            followPausedByUser_ = true;
+        }
+    }
 }
 
 void WaveformWindow::PanByDipDelta(float dipDeltaX) noexcept {
@@ -4428,8 +4519,107 @@ void WaveformWindow::PanByDipDelta(float dipDeltaX) noexcept {
 
     const double frameShift = -static_cast<double>(dipDeltaX) * (span / static_cast<double>(canvasW));
     const double newStart = std::clamp(viewStartFrame_ + frameShift, 0.0, total - span);
+    if (std::fabs(newStart - viewStartFrame_) > 1e-6 && player_.IsPlaying() && settings_.followPlayhead) {
+        followPausedByUser_ = true;
+    }
     viewStartFrame_ = newStart;
     viewEndFrame_ = newStart + span;
+}
+
+void WaveformWindow::TogglePlaybackWithFollow() {
+    if (player_.IsPlaying()) {
+        player_.Pause();
+        followPausedByUser_ = false;
+    } else if (player_.Play()) {
+        OnPlaybackStartedForFollow();
+    }
+    if (hwnd_ != nullptr) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void WaveformWindow::ComputeFollowBounds(double& outMaxStart, uint64_t& outRegionStart) const noexcept {
+    const double total = static_cast<double>(audioBuffer_->frameCount);
+    const double span = std::max(1.0, viewEndFrame_ - viewStartFrame_);
+    const double sampleMaxStart = std::max(0.0, total - span);
+    if (HasSelection()) {
+        outRegionStart = selStartFrame_;
+        const double rStart = static_cast<double>(selStartFrame_);
+        const double rEnd = static_cast<double>(std::min<uint64_t>(selEndFrame_, audioBuffer_->frameCount));
+        const double selMaxStart = std::max(rStart, rEnd - span);
+        outMaxStart = std::clamp(selMaxStart, 0.0, sampleMaxStart);
+    } else {
+        outRegionStart = 0;
+        outMaxStart = sampleMaxStart;
+    }
+}
+
+void WaveformWindow::SnapViewPlayheadToLeft(uint64_t playFrame) noexcept {
+    if (!audioBuffer_ || audioBuffer_->frameCount < 2) {
+        return;
+    }
+    const double total = static_cast<double>(audioBuffer_->frameCount);
+    const double span = viewEndFrame_ - viewStartFrame_;
+    if (span >= total - 0.5 || span < 1.0) {
+        return;
+    }
+    double maxStart = 0.0;
+    uint64_t regionStart = 0;
+    ComputeFollowBounds(maxStart, regionStart);
+    const double p = static_cast<double>(std::min<uint64_t>(playFrame, audioBuffer_->frameCount));
+    const double newStart = std::clamp(p, 0.0, maxStart);
+    viewStartFrame_ = newStart;
+    viewEndFrame_ = std::min(total, newStart + span);
+}
+
+void WaveformWindow::OnPlaybackStartedForFollow() noexcept {
+    followPausedByUser_ = false;
+    if (!settings_.followPlayhead || markerHoldLoop_.active) {
+        return;
+    }
+    SnapViewPlayheadToLeft(player_.GetPlayheadFrame());
+}
+
+void WaveformWindow::UpdateFollowPlayhead() noexcept {
+    if (!settings_.followPlayhead || followPausedByUser_ || markerHoldLoop_.active ||
+        !player_.IsPlaying() || !audioBuffer_ || audioBuffer_->frameCount < 2) {
+        return;
+    }
+    if (pointerMode_ == PointerMode::Selecting ||
+        pointerMode_ == PointerMode::DraggingSelStart ||
+        pointerMode_ == PointerMode::DraggingSelEnd ||
+        pointerMode_ == PointerMode::DraggingMarker ||
+        pointerMode_ == PointerMode::Panning ||
+        pointerMode_ == PointerMode::LoopingMarkerSegment) {
+        return;
+    }
+    const double total = static_cast<double>(audioBuffer_->frameCount);
+    const double span = viewEndFrame_ - viewStartFrame_;
+    if (span >= total - 0.5 || span < 1.0) {
+        return;
+    }
+    double maxStart = 0.0;
+    uint64_t regionStart = 0;
+    ComputeFollowBounds(maxStart, regionStart);
+    const uint64_t playFrame = player_.GetPlayheadFrame();
+    const double p = static_cast<double>(std::min<uint64_t>(playFrame, audioBuffer_->frameCount));
+    if (p < viewStartFrame_ - 0.5 || p > viewEndFrame_ + 0.5) {
+        uint64_t snapFrame = playFrame;
+        if (p < viewStartFrame_ - 0.5 && playFrame >= regionStart &&
+            static_cast<double>(playFrame - regionStart) < span * 0.25) {
+            snapFrame = regionStart;
+        }
+        SnapViewPlayheadToLeft(snapFrame);
+        return;
+    }
+    const double center = viewStartFrame_ + 0.5 * span;
+    if (p >= center) {
+        const double targetStart = std::clamp(p - 0.5 * span, 0.0, maxStart);
+        if (targetStart > viewStartFrame_) {
+            viewStartFrame_ = targetStart;
+            viewEndFrame_ = std::min(total, targetStart + span);
+        }
+    }
 }
 
 uint64_t WaveformWindow::DipXToFrame(float dipX, const D2D1_RECT_F& canvas) const noexcept {
@@ -4579,6 +4769,11 @@ void WaveformWindow::DrawButton(const ToolbarButton& btn) {
 
     brush_->SetColor(bg);
     renderTarget_->FillRoundedRectangle(rr, brush_.Get());
+
+    if (btn.id == ButtonId::Follow && settings_.followPlayhead && followPausedByUser_ && player_.IsPlaying()) {
+        brush_->SetColor(theme_.accent);
+        renderTarget_->DrawRoundedRectangle(rr, brush_.Get(), 1.35f);
+    }
 
     if (btn.id == ButtonId::Settings && btn.label.empty()) {
         DrawGearIcon(btn.rect, fg, bg);
@@ -6137,9 +6332,9 @@ void WaveformWindow::DrawAlsXRayView() {
 
 D2D1_RECT_F WaveformWindow::ComputeSettingsPopoverRect(const LayoutMetrics& layout) const noexcept {
     constexpr float kPopW = 320.0f;
-    const float colorPopH = (settings_.waveformStyle == 2) ? 339.0f : 289.0f;
+    const float colorPopH = (settings_.waveformStyle == 2) ? 389.0f : 339.0f;
     const float kPopH = (settingsTab_ == SettingsTab::General)
-        ? 288.0f
+        ? 312.0f
         : (settingsTab_ == SettingsTab::ColorsAndDsp ? colorPopH : 282.0f);
     const float w = layout.clientRect.right;
     const float right = std::max(std::min(kPopW, w - 8.0f) + 8.0f, w - 8.0f);
@@ -6170,6 +6365,7 @@ std::vector<WaveformWindow::SettingsHitZone> WaveformWindow::BuildSettingsHitZon
             SettingsHitId::ToggleTooltips,
             SettingsHitId::ToggleShortcutHints,
             SettingsHitId::ToggleAutoPlay,
+            SettingsHitId::ToggleFollowPlayhead,
             SettingsHitId::ToggleDefaultSnap,
             SettingsHitId::ToggleDragFades,
             SettingsHitId::ToggleLoudnessMatch,
@@ -6246,6 +6442,8 @@ std::vector<WaveformWindow::SettingsHitZone> WaveformWindow::BuildSettingsHitZon
             pushColorRowZone(SettingsHitId::PickSecondaryColor);
         }
         pushColorRowZone(SettingsHitId::PickPlayheadColor);
+        pushColorRowZone(SettingsHitId::PickSelectionEdgeColor);
+        pushColorRowZone(SettingsHitId::PickSelectionFillColor);
 
         // Reset colors button
         y += 2.0f;
@@ -6302,6 +6500,11 @@ std::wstring WaveformWindow::GetTooltipTextForButton(ButtonId id) const {
             return tip(L"Loop playback or selected region", L"L");
         case ButtonId::AutoPlay:
             return tip(L"Autoplay audio sample when selected", L"A");
+        case ButtonId::Follow:
+            if (settings_.followPlayhead && followPausedByUser_ && player_.IsPlaying()) {
+                return tip(L"Follow playhead paused (manual scroll) — click to resume", L"F");
+            }
+            return tip(L"Follow playhead when zoomed in (snap left -> center scroll)", L"F");
         case ButtonId::Snap:
             return tip(L"Snap selection to non-silent audio bounds & zero crossings", L"Z");
         case ButtonId::SpecToggle:
@@ -6451,6 +6654,7 @@ void WaveformWindow::DrawSettingsPopover(const LayoutMetrics& layout) {
         drawRow(SettingsHitId::ToggleTooltips,      std::wstring(settings_.showTooltips ? L"[✓] " : L"[  ] ") + L"Show button tooltips");
         drawRow(SettingsHitId::ToggleShortcutHints, std::wstring(settings_.showShortcutHints ? L"[✓] " : L"[  ] ") + L"Show shortcut hints");
         drawRow(SettingsHitId::ToggleAutoPlay,      std::wstring(settings_.autoPlayOnSelect ? L"[✓] " : L"[  ] ") + L"Autoplay sample on select");
+        drawRow(SettingsHitId::ToggleFollowPlayhead, std::wstring(settings_.followPlayhead ? L"[✓] " : L"[  ] ") + L"Follow playhead when zoomed");
         drawRow(SettingsHitId::ToggleDefaultSnap,   std::wstring(settings_.snapZeroCrossing ? L"[✓] " : L"[  ] ") + L"Default audio & zero-cross snap");
         drawRow(SettingsHitId::ToggleDragFades,     std::wstring(settings_.microFadesOnDrag ? L"[✓] " : L"[  ] ") + L"Micro-fades on Drag -> Live");
         drawRow(SettingsHitId::ToggleLoudnessMatch, std::wstring(settings_.loudnessMatchEnabled ? L"[✓] " : L"[  ] ") + L"Loudness match (-14 LUFS)");
@@ -6561,6 +6765,8 @@ void WaveformWindow::DrawSettingsPopover(const LayoutMetrics& layout) {
             drawColorRow(L"RMS Fill", theme_.waveRms, SettingsHitId::PickSecondaryColor);
         }
         drawColorRow(L"Playhead", theme_.playhead, SettingsHitId::PickPlayheadColor);
+        drawColorRow(L"Selection Edges", theme_.selectionBorder, SettingsHitId::PickSelectionEdgeColor);
+        drawColorRow(L"Selection Fill", theme_.selectionFill, SettingsHitId::PickSelectionFillColor);
 
         // Reset button
         const D2D1_RECT_F resetR = findZone(SettingsHitId::ResetColors);
