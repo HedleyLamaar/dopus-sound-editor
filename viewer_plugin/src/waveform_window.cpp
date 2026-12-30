@@ -5263,6 +5263,10 @@ void WaveformWindow::DrawBottomFooterAndInfoCard(const LayoutMetrics& layout) {
         D2D1_COLOR_F color;
     };
 
+    const double kHz = sr / 1000.0;
+    const std::wstring chLabel = (buf.channels == 1)
+        ? L"Mono"
+        : (buf.channels == 2 ? L"Stereo" : std::format(L"{} ch", buf.channels));
     const std::wstring peakLine = std::format(
         L"Peak {:+.1f} dB | TP {:+.1f} dBTP",
         buf.peakDbfs,
