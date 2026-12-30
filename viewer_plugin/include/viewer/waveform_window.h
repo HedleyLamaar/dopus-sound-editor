@@ -220,22 +220,6 @@ private:
         PickPeakOutlineColor,
         PickRmsOutlineColor,
         ResetColors,
-        PresetPrimary0,
-        PresetPrimary1,
-        PresetPrimary2,
-        PresetPrimary3,
-        PresetSecondary0,
-        PresetSecondary1,
-        PresetSecondary2,
-        PresetSecondary3,
-        PresetPeakOutline0,
-        PresetPeakOutline1,
-        PresetPeakOutline2,
-        PresetPeakOutline3,
-        PresetRmsOutline0,
-        PresetRmsOutline1,
-        PresetRmsOutline2,
-        PresetRmsOutline3,
         AboutOpenGitHub,
         AboutOpenUsePolicy,
         AboutCheckUpdate,
@@ -574,6 +558,8 @@ private:
     Microsoft::WRL::ComPtr<IDWriteTextFormat> smallBtnFormat_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> monoTextFormat_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> badgeTextFormat_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> clipRegularFormat_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> clipBoldFormat_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> centerTextFormat_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> headingTextFormat_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> leftBodyFormat_;
@@ -592,7 +578,6 @@ private:
     std::wstring statusMessage_;
     std::shared_ptr<const ableton_core::AudioBuffer> audioBuffer_;
     ableton_core::BufferLoudnessStats loudnessStats_{};
-    bool clipHoldDismissed_ = false;
     std::shared_ptr<const ableton_core::AlsProjectInfo> alsInfo_;
     float alsScrollDip_ = 0.0f;
     float alsMaxScrollDip_ = 0.0f;

@@ -84,7 +84,8 @@ private:
     std::atomic<float> pan_{0.0f};
     std::atomic<float> pitchSemitones_{0.0f};
     std::atomic<bool> outputClipped_{false};
-    std::atomic<bool> liveClipping_{false};
+    std::atomic<uint64_t> lastLiveClipTickMs_{0};
+    std::atomic<uint64_t> clipSuppressUntilTickMs_{0};
     std::atomic<bool> seekRequested_{false};
     std::atomic<uint64_t> seekTargetFrame_{0};
 };
