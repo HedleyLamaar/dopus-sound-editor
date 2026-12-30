@@ -187,7 +187,8 @@ private:
         PeakFill,
         RmsFill,
         PeakOutline,
-        RmsOutline
+        RmsOutline,
+        Playhead
     };
 
     enum class SettingsHitId {
@@ -221,6 +222,7 @@ private:
         PickSecondaryColor,
         PickPeakOutlineColor,
         PickRmsOutlineColor,
+        PickPlayheadColor,
         ResetColors,
         AboutOpenGitHub,
         AboutOpenUsePolicy,

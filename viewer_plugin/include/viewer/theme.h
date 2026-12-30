@@ -144,7 +144,8 @@ inline void ApplyCustomWaveformColors(
     uint32_t primaryRgb,
     uint32_t secondaryRgb,
     uint32_t peakOutlineRgb = 0,
-    uint32_t rmsOutlineRgb = 0) noexcept {
+    uint32_t rmsOutlineRgb = 0,
+    uint32_t playheadRgb = 0) noexcept {
     if (primaryRgb != 0) {
         theme.wavePeak = RgbHex(primaryRgb, theme.isDark ? 0.88f : 0.80f);
     }
@@ -157,6 +158,9 @@ inline void ApplyCustomWaveformColors(
     if (rmsOutlineRgb != 0) {
         theme.waveRmsOutline = RgbHex(rmsOutlineRgb, 0.95f);
     }
+    if (playheadRgb != 0) {
+        theme.playhead = RgbHex(playheadRgb, 1.0f);
+    }
 }
 
 // themeMode: 0 = Auto (follow system/DOpus), 1 = Dark, 2 = Light
@@ -166,11 +170,12 @@ inline ViewerTheme ResolveTheme(
     uint32_t primaryRgb,
     uint32_t secondaryRgb,
     uint32_t peakOutlineRgb = 0,
-    uint32_t rmsOutlineRgb = 0) noexcept {
+    uint32_t rmsOutlineRgb = 0,
+    uint32_t playheadRgb = 0) noexcept {
     ViewerTheme t = (themeMode == 1)
         ? MakeDarkTheme()
         : (themeMode == 2 ? MakeLightTheme() : (hostDarkHint ? MakeDarkTheme() : MakeLightTheme()));
-    ApplyCustomWaveformColors(t, primaryRgb, secondaryRgb, peakOutlineRgb, rmsOutlineRgb);
+    ApplyCustomWaveformColors(t, primaryRgb, secondaryRgb, peakOutlineRgb, rmsOutlineRgb, playheadRgb);
     return t;
 }
 

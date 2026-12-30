@@ -44,6 +44,7 @@ struct ViewerSettings {
     uint32_t waveSecondaryRgb = 0;
     uint32_t wavePeakOutlineRgb = 0;
     uint32_t waveRmsOutlineRgb = 0;
+    uint32_t playheadRgb = 0;
 
     // Cached GitHub update check metadata ([Update] section)
     uint64_t lastUpdateCheckUnix = 0;
@@ -133,6 +134,7 @@ struct ViewerSettings {
         waveSecondaryRgb = ::GetPrivateProfileIntW(L"Viewer", L"WaveSecondaryRgb", 0, path.c_str()) & 0x00FFFFFFu;
         wavePeakOutlineRgb = ::GetPrivateProfileIntW(L"Viewer", L"WavePeakOutlineRgb", 0, path.c_str()) & 0x00FFFFFFu;
         waveRmsOutlineRgb = ::GetPrivateProfileIntW(L"Viewer", L"WaveRmsOutlineRgb", 0, path.c_str()) & 0x00FFFFFFu;
+        playheadRgb = ::GetPrivateProfileIntW(L"Viewer", L"PlayheadRgb", 0, path.c_str()) & 0x00FFFFFFu;
 
         wchar_t buf[512]{};
         ::GetPrivateProfileStringW(L"Update", L"LastCheckUnix", L"0", buf, static_cast<DWORD>(std::size(buf)), path.c_str());
@@ -188,6 +190,7 @@ struct ViewerSettings {
         writeUint(L"WaveSecondaryRgb", waveSecondaryRgb);
         writeUint(L"WavePeakOutlineRgb", wavePeakOutlineRgb);
         writeUint(L"WaveRmsOutlineRgb", waveRmsOutlineRgb);
+        writeUint(L"PlayheadRgb", playheadRgb);
 
         const std::wstring lastCheckStr = std::to_wstring(lastUpdateCheckUnix);
         ::WritePrivateProfileStringW(L"Update", L"LastCheckUnix", lastCheckStr.c_str(), path.c_str());

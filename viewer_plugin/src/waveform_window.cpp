@@ -287,7 +287,8 @@ void WaveformWindow::ApplyCurrentTheme() noexcept {
         settings_.wavePrimaryRgb,
         settings_.waveSecondaryRgb,
         settings_.wavePeakOutlineRgb,
-        settings_.waveRmsOutlineRgb);
+        settings_.waveRmsOutlineRgb,
+        settings_.playheadRgb);
 }
 
 void WaveformWindow::ApplyEffectiveDpi() noexcept {
@@ -1377,6 +1378,11 @@ void WaveformWindow::OpenWaveformColorPicker(WaveformColorSlot slot) {
                 ? settings_.waveRmsOutlineRgb
                 : (theme_.isDark ? 0xFFE082u : 0xC26A00u);
             break;
+        case WaveformColorSlot::Playhead:
+            currentRgb = (settings_.playheadRgb != 0)
+                ? settings_.playheadRgb
+                : (theme_.isDark ? 0xFF764Du : 0xE04F26u);
+            break;
     }
 
     CHOOSECOLORW cc{};
@@ -1404,6 +1410,10 @@ void WaveformWindow::OpenWaveformColorPicker(WaveformColorSlot slot) {
             case WaveformColorSlot::RmsOutline:
                 settings_.waveRmsOutlineRgb = chosen;
                 ShowToast(std::format(L"RMS outline color: #{:06X}", chosen), false);
+                break;
+            case WaveformColorSlot::Playhead:
+                settings_.playheadRgb = chosen;
+                ShowToast(std::format(L"Playhead color: #{:06X}", chosen), false);
                 break;
         }
         settings_.Save();
@@ -1763,11 +1773,16 @@ void WaveformWindow::ExecuteSettingsItem(SettingsHitId item) {
             OpenWaveformColorPicker(WaveformColorSlot::RmsOutline);
             break;
 
+        case SettingsHitId::PickPlayheadColor:
+            OpenWaveformColorPicker(WaveformColorSlot::Playhead);
+            break;
+
         case SettingsHitId::ResetColors:
             settings_.wavePrimaryRgb = 0;
             settings_.waveSecondaryRgb = 0;
             settings_.wavePeakOutlineRgb = 0;
             settings_.waveRmsOutlineRgb = 0;
+            settings_.playheadRgb = 0;
             settings_.Save();
             ApplyCurrentTheme();
             ShowToast(L"Reset waveform colors to theme defaults", false);
@@ -6122,7 +6137,7 @@ void WaveformWindow::DrawAlsXRayView() {
 
 D2D1_RECT_F WaveformWindow::ComputeSettingsPopoverRect(const LayoutMetrics& layout) const noexcept {
     constexpr float kPopW = 320.0f;
-    const float colorPopH = (settings_.waveformStyle == 2) ? 314.0f : 264.0f;
+    const float colorPopH = (settings_.waveformStyle == 2) ? 339.0f : 289.0f;
     const float kPopH = (settingsTab_ == SettingsTab::General)
         ? 288.0f
         : (settingsTab_ == SettingsTab::ColorsAndDsp ? colorPopH : 282.0f);
@@ -6230,6 +6245,7 @@ std::vector<WaveformWindow::SettingsHitZone> WaveformWindow::BuildSettingsHitZon
         if (style == 0 || style == 2) {
             pushColorRowZone(SettingsHitId::PickSecondaryColor);
         }
+        pushColorRowZone(SettingsHitId::PickPlayheadColor);
 
         // Reset colors button
         y += 2.0f;
@@ -6544,6 +6560,7 @@ void WaveformWindow::DrawSettingsPopover(const LayoutMetrics& layout) {
         if (style == 0 || style == 2) {
             drawColorRow(L"RMS Fill", theme_.waveRms, SettingsHitId::PickSecondaryColor);
         }
+        drawColorRow(L"Playhead", theme_.playhead, SettingsHitId::PickPlayheadColor);
 
         // Reset button
         const D2D1_RECT_F resetR = findZone(SettingsHitId::ResetColors);
