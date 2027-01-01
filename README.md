@@ -1,6 +1,6 @@
 <img width="366" height="509" alt="image" src="https://github.com/user-attachments/assets/3ccca55e-d361-4034-a1a6-11b06fa35068" />
 
-# DOpus Sound Editor for Ableton v1.1.2 (Windows x64)
+# DOpus Sound Editor for Ableton v1.1.3 (Windows x64)
 
 Production-grade **Viewer Plugin DLL**, **companion CLI helper**, and **JScript Add-in** for **Directory Opus 13** (**Windows 10 / Windows 11 x64 only**) tailored to **Ableton Live 12**.
 
@@ -12,7 +12,7 @@ Production-grade **Viewer Plugin DLL**, **companion CLI helper**, and **JScript 
 
 ## Install (End Users)
 
-1. Download the latest **`DOpusSoundEditorForAbleton-Setup-x64-v1.1.2.exe`** from the [GitHub Releases](https://github.com/HedleyLamaar/dopus-sound-editor/releases) page.
+1. Download the latest **`DOpusSoundEditorForAbleton-Setup-x64-v1.1.3.exe`** from the [GitHub Releases](https://github.com/HedleyLamaar/dopus-sound-editor/releases) page.
 2. Run the setup wizard (requires Administrator privileges to install into `C:\Program Files\GPSoftware\Directory Opus\Viewers\`).
    - Automatically detects your Directory Opus 13 install folder from the registry.
    - Removes any legacy `%AppData%\GPSoftware\Directory Opus\Viewers\dopus_ableton_viewer.dll` copy to prevent duplicates.
@@ -70,7 +70,7 @@ cmake --build --preset x64-release
 powershell -ExecutionPolicy Bypass -File "scripts\deploy_plugin.ps1" -SkipBuild
 ```
 
-To build the distributable x64 installer (`dist\DOpusSoundEditorForAbleton-Setup-x64-v1.1.2.exe`):
+To build the distributable x64 installer (`dist\DOpusSoundEditorForAbleton-Setup-x64-v1.1.3.exe`):
 ```bat
 powershell -ExecutionPolicy Bypass -File "scripts\build_installer.ps1" -SkipBuild
 ```

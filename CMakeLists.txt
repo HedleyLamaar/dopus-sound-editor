@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.25)
 
 project(dopus_ableton_suite
-    VERSION 1.1.2
+    VERSION 1.1.3
     DESCRIPTION "DOpus Sound Editor for Ableton - Directory Opus 13 Viewer Plugin and Script Add-in (Windows 10/11 x64 only)"
     LANGUAGES CXX
 )

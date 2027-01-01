@@ -91,7 +91,6 @@ private:
         AutoPlay,
         Follow,
         Snap,
-        SpecToggle,
         PitchBadge,
         LoudnessMatch,
         ClipBadge,
@@ -113,6 +112,7 @@ private:
         Convert,
         Row1Overflow,
         Row2Overflow,
+        Row3Overflow,
         Settings,
         MixerBadge,
         InfoBadge,
@@ -219,6 +219,9 @@ private:
         CycleStripThresh,
         CycleStripPad,
         CycleFadeMs,
+        ViewModeWave,
+        ViewModeOverlay,
+        ViewModeSpec,
         WaveStyleFilled,
         WaveStyleOutline,
         WaveStyleBoth,
@@ -251,6 +254,7 @@ private:
         LoopingMarkerSegment,
         PendingDragMarkerSegmentToLive,
         PendingDragToLive,
+        PendingDragSlices,
         Panning
     };
 
@@ -318,7 +322,8 @@ private:
     enum class OverflowMenuKind {
         None,
         Row1,
-        Row2
+        Row2,
+        Row3
     };
 
     struct OverflowMenuItem {
@@ -357,6 +362,7 @@ private:
         D2D1_RECT_F clientRect{};
         D2D1_RECT_F transportBarRect{};
         D2D1_RECT_F dspBarRect{};
+        D2D1_RECT_F row3BarRect{};
         D2D1_RECT_F bottomBarRect{};
         D2D1_RECT_F timeTextRect{};
         D2D1_RECT_F toastTextRect{};
@@ -376,11 +382,13 @@ private:
         D2D1_RECT_F infoFontIncRect{};
         D2D1_RECT_F row1OverflowBtnRect{};
         D2D1_RECT_F row2OverflowBtnRect{};
+        D2D1_RECT_F row3OverflowBtnRect{};
         D2D1_RECT_F canvasTimeRect{};
         bool timeInCanvasBottomRight = false;
         D2D1_RECT_F updateBannerRect{};
         std::vector<OverflowMenuItem> row1Overflow;
         std::vector<OverflowMenuItem> row2Overflow;
+        std::vector<OverflowMenuItem> row3Overflow;
         std::vector<ToolbarButton> buttons;
     };
 
@@ -478,7 +486,8 @@ private:
     void EndMarkerSegmentHoldLoop() noexcept;
     void BeginInlineMarkerRename(size_t idx);
     void CommitInlineMarkerRename(bool cancel);
-    void PerformExportSlicesFromMarkers();
+    void PerformExportSlicesFromMarkers(std::wstring_view targetDir = {});
+    [[nodiscard]] std::wstring PickSlicesDestinationFolder() const;
 
     // .als X-Ray actions
     void ExecuteAlsAction(ButtonId id);
@@ -494,6 +503,7 @@ private:
     void PerformSaveAtomic();
     void PerformSplitStereo();
     void BeginDragSelectionToAbleton();
+    void BeginDragAllSlices();
     void BeginDragRangeToAbleton(
         uint64_t startFrame,
         uint64_t endFrame,
