@@ -1249,10 +1249,49 @@ void WaveformWindow::CommitInlineMarkerRename(bool cancel) {
     }
 }
 
-void WaveformWindow::PerformExportSlicesFromMarkers(std::wstring_view targetDir) {
+void WaveformWindow::PerformExportSlicesFromMarkers(std::wstring_view targetDir, bool confirmInPlace) {
     if (!audioBuffer_ || audioBuffer_->markers.empty()) {
         ShowToast(L"Place at least one marker (M) first", true);
         return;
+    }
+
+    if (targetDir.empty() && confirmInPlace && settings_.confirmSliceSaveInPlace && audioBuffer_->frameCount > 16) {
+        std::vector<uint64_t> sortedFrames;
+        sortedFrames.reserve(audioBuffer_->markers.size());
+        for (const auto& m : audioBuffer_->markers) {
+            sortedFrames.push_back(std::min<uint64_t>(m.frame, audioBuffer_->frameCount - 1));
+        }
+        std::sort(sortedFrames.begin(), sortedFrames.end());
+
+        uint64_t lastBound = 0;
+        size_t interiorCount = 0;
+        for (uint64_t f : sortedFrames) {
+            if (f > lastBound + 8 && f + 8 < audioBuffer_->frameCount) {
+                ++interiorCount;
+                lastBound = f;
+            }
+        }
+
+        if (interiorCount > 0) {
+            const size_t sliceCount = interiorCount + 1;
+            std::wstring srcDir;
+            const std::wstring& srcPath = audioBuffer_->filePath.empty() ? currentPath_ : audioBuffer_->filePath;
+            const size_t slash = srcPath.find_last_of(L"\\/");
+            if (slash != std::wstring::npos) {
+                srcDir = srcPath.substr(0, slash);
+            }
+            const std::wstring msg = srcDir.empty()
+                ? std::format(L"Save {} slice WAV file(s) to the source folder?\n\nYou can disable this prompt in Settings → Split.", sliceCount)
+                : std::format(L"Save {} slice WAV file(s) to:\n{}\n\nYou can disable this prompt in Settings → Split.", sliceCount, srcDir);
+            const int choice = ::MessageBoxW(
+                hwnd_,
+                msg.c_str(),
+                L"Save Slices to Source Folder",
+                MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON1);
+            if (choice != IDYES) {
+                return;
+            }
+        }
     }
 
     const auto res = ableton_core::ExportSlicesFromMarkers(
@@ -1766,7 +1805,7 @@ void WaveformWindow::BeginDragAllSlices() {
         return;
     }
 
-    const DragDropResult dragRes = StartOleFilesDragDrop(res.exportedPaths);
+    const DragDropResult dragRes = StartOleFilesDragDrop(res.exportedPaths, true);
     if (dragRes.outcome == DragDropOutcome::Dropped) {
         if (dragRes.target == DragDropTargetKind::AbletonLive) {
             ShowToast(std::format(L"Dropped {} slice(s) -> Ableton Live", res.exportedPaths.size()), false);
@@ -1797,9 +1836,22 @@ void WaveformWindow::ExecuteSettingsItem(SettingsHitId item) {
         case SettingsHitId::TabColors:
             settingsTab_ = SettingsTab::ColorsAndDsp;
             return;
+        case SettingsHitId::TabSplit:
+            settingsTab_ = SettingsTab::Split;
+            return;
         case SettingsHitId::TabAbout:
             settingsTab_ = SettingsTab::About;
             return;
+
+        case SettingsHitId::ToggleConfirmSliceSave:
+            settings_.confirmSliceSaveInPlace = !settings_.confirmSliceSaveInPlace;
+            settings_.Save();
+            ShowToast(
+                settings_.confirmSliceSaveInPlace
+                    ? L"Confirm slice save to source: ON"
+                    : L"Confirm slice save to source: OFF",
+                false);
+            break;
 
         case SettingsHitId::ToggleTooltips:
             settings_.showTooltips = !settings_.showTooltips;
@@ -2335,7 +2387,7 @@ void WaveformWindow::ExecuteButtonAction(ButtonId id, bool shiftHeld, bool right
             break;
 
         case ButtonId::MarkerSplit:
-            PerformExportSlicesFromMarkers();
+            PerformExportSlicesFromMarkers({}, true);
             break;
 
         case ButtonId::Undo:
@@ -2613,12 +2665,14 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                             }
                             return 0;
                         }
-                        if (ovHit == ButtonId::MarkerSplit && altHeld) {
+                        if (ovHit == ButtonId::MarkerSplit) {
                             CloseOverflowMenu();
                             if (loadState_ == LoadState::Ready && audioBuffer_ && !audioBuffer_->markers.empty()) {
                                 pointerMode_ = PointerMode::PendingDragSlices;
                                 dragAnchorPx_ = POINT{pxX, pxY};
                                 ::SetCapture(hwnd_);
+                            } else {
+                                ShowToast(L"Place at least one marker (M) first", true);
                             }
                             return 0;
                         }
@@ -2780,7 +2834,7 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 return 0;
             }
 
-            if (btn == ButtonId::MarkerSplit && altHeld) {
+            if (btn == ButtonId::MarkerSplit) {
                 if (loadState_ == LoadState::Ready && audioBuffer_ && !audioBuffer_->markers.empty()) {
                     pointerMode_ = PointerMode::PendingDragSlices;
                     dragAnchorPx_ = POINT{pxX, pxY};
@@ -2965,7 +3019,12 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             } else if (pointerMode_ == PointerMode::PendingDragToLive) {
                 ShowToast(L"Hold & drag 'DRAG -> LIVE' onto Ableton Live 12 or a folder", false);
             } else if (pointerMode_ == PointerMode::PendingDragSlices) {
-                ShowToast(L"Alt+Drag 'SLICES' onto Ableton Live 12 or a folder", false);
+                pointerMode_ = PointerMode::None;
+                if (::GetCapture() == hwnd_) {
+                    ::ReleaseCapture();
+                }
+                PerformExportSlicesFromMarkers({}, true);
+                return 0;
             }
 
             pointerMode_ = PointerMode::None;
@@ -3009,7 +3068,6 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             if (viewMode_ == ViewMode::AlsProject) {
                 return 0;
             }
-            const bool ctrlHeld = (wParam & MK_CONTROL) != 0;
             const float x = PxToDip(GET_X_LPARAM(lParam));
             const float y = PxToDip(GET_Y_LPARAM(lParam));
             const LayoutMetrics layout = ComputeLayout();
@@ -3028,13 +3086,13 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 }
                 if (ovHit == ButtonId::MarkerSplit) {
                     CloseOverflowMenu();
-                    if (ctrlHeld) {
-                        const std::wstring dir = PickSlicesDestinationFolder();
-                        if (!dir.empty()) {
-                            PerformExportSlicesFromMarkers(dir);
-                        }
-                    } else {
-                        PerformExportSlicesFromMarkers({});
+                    if (loadState_ != LoadState::Ready || !audioBuffer_ || audioBuffer_->markers.empty()) {
+                        ShowToast(L"Place at least one marker (M) first", true);
+                        return 0;
+                    }
+                    const std::wstring dir = PickSlicesDestinationFolder();
+                    if (!dir.empty()) {
+                        PerformExportSlicesFromMarkers(dir, false);
                     }
                     return 0;
                 }
@@ -3086,15 +3144,15 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 ExecuteButtonAction(ButtonId::PitchBadge, (wParam & MK_SHIFT) != 0, true);
                 return 0;
             }
-            // Right-click SLICES saves to source folder; Ctrl+Right-click opens folder picker.
+            // Right-click SLICES opens Save As folder picker.
             if (rBtn == ButtonId::MarkerSplit) {
-                if (ctrlHeld) {
-                    const std::wstring dir = PickSlicesDestinationFolder();
-                    if (!dir.empty()) {
-                        PerformExportSlicesFromMarkers(dir);
-                    }
-                } else {
-                    PerformExportSlicesFromMarkers({});
+                if (loadState_ != LoadState::Ready || !audioBuffer_ || audioBuffer_->markers.empty()) {
+                    ShowToast(L"Place at least one marker (M) first", true);
+                    return 0;
+                }
+                const std::wstring dir = PickSlicesDestinationFolder();
+                if (!dir.empty()) {
+                    PerformExportSlicesFromMarkers(dir, false);
                 }
                 return 0;
             }
@@ -3774,7 +3832,7 @@ LRESULT WaveformWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             }
 
             if (ctrlHeld && shiftHeld && wParam == 'M') {
-                PerformExportSlicesFromMarkers();
+                PerformExportSlicesFromMarkers({}, true);
                 return 0;
             }
             if (ctrlHeld && shiftHeld && wParam == 'C') {
@@ -4314,6 +4372,7 @@ WaveformWindow::LayoutMetrics WaveformWindow::ComputeLayout() const {
         bool accent;
         float extraGapBefore;
         bool groupStart;
+        bool isDragPill = false;
     };
 
     std::vector<RowCandidate> r2Items;
@@ -4409,7 +4468,7 @@ WaveformWindow::LayoutMetrics WaveformWindow::ComputeLayout() const {
     r3Items.push_back({ButtonId::Undo,        44.0f, L"UNDO",    L"Undo",                   L"Ctrl+Z",     false, ready && !undoStack_.empty(), false, 0.0f, false});
     r3Items.push_back({ButtonId::MarkerAdd,   30.0f, L"+M",      L"Add Marker at Playhead", L"M",          false, ready,                      false, 6.0f, true});
     r3Items.push_back({ButtonId::MarkerDel,   30.0f, L"-M",      L"Delete Selected Marker", L"Del",        false, hasSelectedMarker,          false, 0.0f, false});
-    r3Items.push_back({ButtonId::MarkerSplit, 48.0f, L"SLICES",  L"Export / Drag Slices",   L"Ctrl+Shf+M", false, hasMarkers,                 false, 0.0f, false});
+    r3Items.push_back({ButtonId::MarkerSplit, 48.0f, L"SLICES",  L"Drag / Export Slices",   L"Ctrl+Shf+M", false, hasMarkers,                 false, 0.0f, false, true});
     r3Items.push_back({ButtonId::Save,        44.0f, L"SAVE",    hasUnsavedEdits_ ? L"Save WAV *" : L"Save WAV", L"Ctrl+S", false, ready && hasUnsavedEdits_, hasUnsavedEdits_, 6.0f, true});
     r3Items.push_back({ButtonId::Convert,     56.0f, L"CONVERT", L"Convert / Export...",    L"Ctrl+Shf+C", false, ready,                      false, 0.0f, false});
 
@@ -4438,7 +4497,7 @@ WaveformWindow::LayoutMetrics WaveformWindow::ComputeLayout() const {
                 std::move(item.label),
                 item.active,
                 item.enabled,
-                false,
+                item.isDragPill,
                 item.accent,
                 false
             });
@@ -4455,7 +4514,7 @@ WaveformWindow::LayoutMetrics WaveformWindow::ComputeLayout() const {
                 std::move(item.shortcut),
                 item.active,
                 item.enabled,
-                false,
+                item.isDragPill,
                 item.accent,
                 sepBefore
             });
@@ -6691,11 +6750,13 @@ void WaveformWindow::DrawAlsXRayView() {
 }
 
 D2D1_RECT_F WaveformWindow::ComputeSettingsPopoverRect(const LayoutMetrics& layout) const noexcept {
-    constexpr float kPopW = 320.0f;
+    constexpr float kPopW = 344.0f;
     const float colorPopH = (settings_.waveformStyle == 2) ? 413.0f : 363.0f;
     const float kPopH = (settingsTab_ == SettingsTab::General)
         ? 338.0f
-        : (settingsTab_ == SettingsTab::ColorsAndDsp ? colorPopH : 282.0f);
+        : (settingsTab_ == SettingsTab::ColorsAndDsp
+            ? colorPopH
+            : (settingsTab_ == SettingsTab::Split ? 242.0f : 282.0f));
     const float w = layout.clientRect.right;
     const float right = std::max(std::min(kPopW, w - 8.0f) + 8.0f, w - 8.0f);
     const float left = std::max(8.0f, right - std::min(kPopW, std::max(240.0f, w - 16.0f)));
@@ -6710,13 +6771,18 @@ std::vector<WaveformWindow::SettingsHitZone> WaveformWindow::BuildSettingsHitZon
     const float tabBot = tabTop + 22.0f;
     const float innerW = (pop.right - pop.left) - 12.0f;
     const float tabGap = 4.0f;
-    const float tabW = (innerW - tabGap * 2.0f) / 3.0f;
+    const float availTabsW = std::max(120.0f, innerW - tabGap * 3.0f);
+    const float wGen   = availTabsW * 0.24f;
+    const float wDsp   = availTabsW * 0.34f;
+    const float wSplit = availTabsW * 0.19f;
     const float t0 = pop.left + 6.0f;
-    const float t1 = t0 + tabW + tabGap;
-    const float t2 = t1 + tabW + tabGap;
-    zones.push_back({SettingsHitId::TabGeneral, D2D1::RectF(t0, tabTop, t0 + tabW, tabBot)});
-    zones.push_back({SettingsHitId::TabColors,  D2D1::RectF(t1, tabTop, t1 + tabW, tabBot)});
-    zones.push_back({SettingsHitId::TabAbout,   D2D1::RectF(t2, tabTop, pop.right - 6.0f, tabBot)});
+    const float t1 = t0 + wGen + tabGap;
+    const float t2 = t1 + wDsp + tabGap;
+    const float t3 = t2 + wSplit + tabGap;
+    zones.push_back({SettingsHitId::TabGeneral, D2D1::RectF(t0, tabTop, t0 + wGen, tabBot)});
+    zones.push_back({SettingsHitId::TabColors,  D2D1::RectF(t1, tabTop, t1 + wDsp, tabBot)});
+    zones.push_back({SettingsHitId::TabSplit,   D2D1::RectF(t2, tabTop, t2 + wSplit, tabBot)});
+    zones.push_back({SettingsHitId::TabAbout,   D2D1::RectF(t3, tabTop, pop.right - 6.0f, tabBot)});
 
     float y = tabBot + 6.0f;
 
@@ -6828,6 +6894,8 @@ std::vector<WaveformWindow::SettingsHitZone> WaveformWindow::BuildSettingsHitZon
         // Reset colors button
         y += 2.0f;
         zones.push_back({SettingsHitId::ResetColors, D2D1::RectF(pop.left + 8.0f, y, pop.right - 8.0f, y + 22.0f)});
+    } else if (settingsTab_ == SettingsTab::Split) {
+        zones.push_back({SettingsHitId::ToggleConfirmSliceSave, D2D1::RectF(pop.left + 6.0f, y, pop.right - 6.0f, y + 22.0f)});
     } else {
         // About tab link & update buttons (aligned with DrawSettingsPopover)
         const float midX = 0.5f * (pop.left + pop.right);
@@ -6926,7 +6994,7 @@ std::wstring WaveformWindow::GetTooltipTextForButton(ButtonId id) const {
         case ButtonId::MarkerDel:
             return tip(L"Delete selected marker", L"Del or R-click flag");
         case ButtonId::MarkerSplit:
-            return L"L/R-click: Save to source | Ctrl+R-click: Pick folder | Alt+Drag: Drop slices";
+            return L"Hold & drag: Ableton / Folder (Drum Rack pads sequentially) | L-click: Save to source | R-click: Save As";
         case ButtonId::Undo:
             return tip(L"Undo last edit", L"Ctrl+Z");
         case ButtonId::Save:
@@ -6934,7 +7002,7 @@ std::wstring WaveformWindow::GetTooltipTextForButton(ButtonId id) const {
         case ButtonId::Convert:
             return tip(L"Convert / export to WAV, FLAC, AIFF, MP3, or OGG with custom settings", L"Ctrl+Shift+C");
         case ButtonId::Settings:
-            return tip(L"Settings: tooltips, auto-tag, UI zoom, DSP, colors & About", L"Ctrl +/-/0");
+            return tip(L"Settings: tooltips, auto-tag, UI zoom, DSP, colors, Split & About", L"Ctrl +/-/0");
         case ButtonId::MixerBadge:
             return std::format(
                 L"Audition Mixer ({}, {}) — preview only, saved across sessions",
@@ -6979,6 +7047,7 @@ void WaveformWindow::DrawSettingsPopover(const LayoutMetrics& layout) {
     };
     drawTab(SettingsHitId::TabGeneral, L"General", settingsTab_ == SettingsTab::General);
     drawTab(SettingsHitId::TabColors, L"DSP & Colors", settingsTab_ == SettingsTab::ColorsAndDsp);
+    drawTab(SettingsHitId::TabSplit, L"Split", settingsTab_ == SettingsTab::Split);
 
     // About tab (highlights with yellow border + dot when an update is available)
     {
@@ -7186,6 +7255,44 @@ void WaveformWindow::DrawSettingsPopover(const LayoutMetrics& layout) {
         smallBtnFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
         constexpr wchar_t kResetLbl[] = L"Reset Waveform Colors";
         renderTarget_->DrawTextW(kResetLbl, static_cast<UINT32>(std::wcslen(kResetLbl)), smallBtnFormat_.Get(), resetR, brush_.Get());
+    } else if (settingsTab_ == SettingsTab::Split) {
+        drawRow(
+            SettingsHitId::ToggleConfirmSliceSave,
+            std::wstring(settings_.confirmSliceSaveInPlace ? L"[✓] " : L"[  ] ") +
+                L"Confirm save to source folder");
+
+        const float divY = pop.top + 66.0f;
+        brush_->SetColor(theme_.border);
+        renderTarget_->DrawLine(
+            D2D1::Point2F(pop.left + 10.0f, divY),
+            D2D1::Point2F(pop.right - 10.0f, divY),
+            brush_.Get(),
+            1.0f);
+
+        float y = divY + 10.0f;
+        auto drawSplitLine = [&](std::wstring_view text, const D2D1_COLOR_F& color, float h, IDWriteTextFormat* fmt) {
+            brush_->SetColor(color);
+            fmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            renderTarget_->DrawTextW(
+                text.data(),
+                static_cast<UINT32>(text.size()),
+                fmt,
+                D2D1::RectF(pop.left + 12.0f, y, pop.right - 12.0f, y + h),
+                brush_.Get());
+            y += h;
+        };
+
+        drawSplitLine(L"SLICES Button & Context-Aware Drop", theme_.accent, 19.0f, leftBodyFormat_.Get());
+        drawSplitLine(L"• L-click: Save slices to source folder", theme_.textPrimary, 17.0f, smallBtnFormat_.Get());
+        drawSplitLine(L"• R-click: Save As... (pick folder)", theme_.textPrimary, 17.0f, smallBtnFormat_.Get());
+        drawSplitLine(L"• Hold & drag (no modifier):", theme_.textPrimary, 17.0f, smallBtnFormat_.Get());
+        drawSplitLine(L"   Drum Rack pad → C1, C#1, D1, D#1...", theme_.textSecondary, 16.0f, smallBtnFormat_.Get());
+        drawSplitLine(L"   Arrangement / Session → drops as clips", theme_.textSecondary, 16.0f, smallBtnFormat_.Get());
+        drawSplitLine(L"   Folder / Desktop → copies WAV slices", theme_.textSecondary, 16.0f, smallBtnFormat_.Get());
+        y += 4.0f;
+        drawSplitLine(L"Tip: Hold Alt only when dropping on a", theme_.textSecondary, 15.0f, smallBtnFormat_.Get());
+        drawSplitLine(L"Drum Rack pad to layer into 1 Instrument Rack.", theme_.textSecondary, 15.0f, smallBtnFormat_.Get());
+        smallBtnFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
     } else {
         // About tab
         float y = pop.top + 38.0f;

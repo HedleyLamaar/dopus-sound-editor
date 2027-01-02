@@ -181,7 +181,8 @@ private:
     enum class SettingsTab {
         General = 0,
         ColorsAndDsp = 1,
-        About = 2
+        Split = 2,
+        About = 3
     };
 
     enum class WaveformColorSlot {
@@ -198,6 +199,7 @@ private:
         None,
         TabGeneral,
         TabColors,
+        TabSplit,
         TabAbout,
         ToggleTooltips,
         ToggleShortcutHints,
@@ -207,6 +209,7 @@ private:
         ToggleDragFades,
         ToggleLoudnessMatch,
         ToggleAutoSaveTags,
+        ToggleConfirmSliceSave,
         CycleThemeMode,
         MarkerMinLoopDec,
         MarkerMinLoopInc,
@@ -486,7 +489,7 @@ private:
     void EndMarkerSegmentHoldLoop() noexcept;
     void BeginInlineMarkerRename(size_t idx);
     void CommitInlineMarkerRename(bool cancel);
-    void PerformExportSlicesFromMarkers(std::wstring_view targetDir = {});
+    void PerformExportSlicesFromMarkers(std::wstring_view targetDir = {}, bool confirmInPlace = false);
     [[nodiscard]] std::wstring PickSlicesDestinationFolder() const;
 
     // .als X-Ray actions

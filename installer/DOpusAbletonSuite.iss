@@ -3,7 +3,7 @@
 ; Repository: https://github.com/HedleyLamaar/dopus-sound-editor
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.1.3"
+  #define MyAppVersion "1.1.4"
 #endif
 
 #ifndef BuildDir

@@ -23,6 +23,7 @@ struct ViewerSettings {
     bool autoPlayOnSelect = false;
     bool followPlayhead = true;
     bool autoSaveBpmKeyMetadata = false;
+    bool confirmSliceSaveInPlace = true;    // Confirm popup when left-clicking SLICES to save into source folder
     bool infoBoxOpen = true;                // Info card defaults open when active; collapsible from bottom-right footer
     bool mixerBoxOpen = false;              // Mixer card defaults collapsed on first run; collapsible from bottom-left footer
     float mixerVolume = 1.0f;               // 0.0f .. 1.0f (-inf .. 0.0 dB, quadratic perceptual taper)
@@ -92,6 +93,7 @@ struct ViewerSettings {
         autoPlayOnSelect = ::GetPrivateProfileIntW(L"Viewer", L"AutoPlayOnSelect", 0, path.c_str()) != 0;
         followPlayhead = ::GetPrivateProfileIntW(L"Viewer", L"FollowPlayhead", 1, path.c_str()) != 0;
         autoSaveBpmKeyMetadata = ::GetPrivateProfileIntW(L"Viewer", L"AutoSaveBpmKeyMetadata", 0, path.c_str()) != 0;
+        confirmSliceSaveInPlace = ::GetPrivateProfileIntW(L"Viewer", L"ConfirmSliceSaveInPlace", 1, path.c_str()) != 0;
         infoBoxOpen = ::GetPrivateProfileIntW(L"Viewer", L"InfoBoxOpen", 1, path.c_str()) != 0;
         mixerBoxOpen = ::GetPrivateProfileIntW(L"Viewer", L"MixerBoxOpen", 0, path.c_str()) != 0;
         const int mixerVolPermille = static_cast<int>(
@@ -182,6 +184,7 @@ struct ViewerSettings {
         writeInt(L"AutoPlayOnSelect", autoPlayOnSelect ? 1 : 0);
         writeInt(L"FollowPlayhead", followPlayhead ? 1 : 0);
         writeInt(L"AutoSaveBpmKeyMetadata", autoSaveBpmKeyMetadata ? 1 : 0);
+        writeInt(L"ConfirmSliceSaveInPlace", confirmSliceSaveInPlace ? 1 : 0);
         writeInt(L"InfoBoxOpen", infoBoxOpen ? 1 : 0);
         writeInt(L"MixerBoxOpen", mixerBoxOpen ? 1 : 0);
         writeInt(L"MixerVolumePermille", static_cast<int>(std::lround(std::clamp(mixerVolume, 0.0f, 1.0f) * 1000.0f)));

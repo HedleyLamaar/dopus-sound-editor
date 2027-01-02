@@ -26,7 +26,9 @@ struct DragDropResult {
 // Initiates a standard Windows OLE Drag-and-Drop operation (Shell IDataObject / CF_HDROP)
 // for one or more files on disk so they can be dropped onto Ableton Live 12 (Arrangement
 // or Session view), Desktop, Windows Explorer, or Directory Opus lister folders.
-[[nodiscard]] DragDropResult StartOleFilesDragDrop(const std::vector<std::wstring>& filePaths);
+[[nodiscard]] DragDropResult StartOleFilesDragDrop(
+    const std::vector<std::wstring>& filePaths,
+    bool copyOnly = false);
 
 // Convenience single-file wrapper.
 [[nodiscard]] DragDropOutcome StartOleFileDragDrop(std::wstring_view filePath);

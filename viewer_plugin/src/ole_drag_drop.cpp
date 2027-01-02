@@ -431,7 +431,7 @@ public:
 
 } // namespace
 
-DragDropResult StartOleFilesDragDrop(const std::vector<std::wstring>& filePaths) {
+DragDropResult StartOleFilesDragDrop(const std::vector<std::wstring>& filePaths, bool copyOnly) {
     DragDropResult result{};
     if (filePaths.empty()) {
         return result;
@@ -452,10 +452,13 @@ DragDropResult StartOleFilesDragDrop(const std::vector<std::wstring>& filePaths)
     }
 
     DWORD effect = DROPEFFECT_NONE;
+    const DWORD allowedEffects = copyOnly
+        ? DROPEFFECT_COPY
+        : (DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK);
     const HRESULT hr = ::DoDragDrop(
         dataObject.Get(),
         dropSource.Get(),
-        DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK,
+        allowedEffects,
         &effect);
 
     if (hr == DRAGDROP_S_DROP && effect != DROPEFFECT_NONE) {
